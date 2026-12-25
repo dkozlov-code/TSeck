@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
-    QuitMode, Render, StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, px, relative, rgb, size,
+    App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu,
+    MenuItem, OsAction, ParentElement, PathPromptOptions, QuitMode, Render, SharedString,
+    StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, div, px, relative, rgb, size, svg,
 };
 use gpui_platform::application;
 
@@ -22,19 +23,37 @@ use crate::rag::{self, RagAnswer};
 use crate::report;
 use crate::theme;
 
-// OpenCode desktop dark design tokens (see `theme.rs` for the upstream values).
-const PAPER: u32 = theme::BG_BASE;
-const SURFACE: u32 = theme::BG_LAYER_01;
-const WHITE: u32 = theme::BG_INPUT;
-const INK: u32 = theme::TEXT_BASE;
-const MUTED: u32 = theme::TEXT_MUTED;
-const FAINT: u32 = theme::TEXT_FAINT;
-const LINE: u32 = theme::BORDER_BASE;
-const ACCENT: u32 = theme::ACCENT;
-const ACCENT_TEXT: u32 = theme::TEXT_ACCENT;
-const RISK_MEDIUM: u32 = theme::WARNING_FG;
 const RADIUS_PANEL: f32 = theme::RADIUS_PANEL;
 const RADIUS_ROW: f32 = theme::RADIUS_ROW;
+
+actions!(
+    tseck,
+    [
+        AboutApp,
+        QuitApp,
+        HideApp,
+        HideOtherApps,
+        ShowAllApps,
+        MinimizeWindow,
+        ZoomWindow,
+        CloseWindow,
+        ToggleFullscreen,
+        OpenSettings,
+        ToggleSidebar,
+        ShowDashboard,
+        ShowDocuments,
+        ShowQa,
+        ShowTeam,
+        ShowReport,
+        ShowSettings,
+        CopyField,
+        CutField,
+        PasteField,
+        SelectAllField,
+        UndoField,
+        RedoField,
+    ]
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -75,6 +94,17 @@ impl Tab {
             Tab::Team => "Команда",
             Tab::Report => "Отчёт",
             Tab::Settings => "Настройки",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Tab::Dashboard => "icons/dashboard.svg",
+            Tab::Documents => "icons/documents.svg",
+            Tab::Qa => "icons/qa.svg",
+            Tab::Team => "icons/team.svg",
+            Tab::Report => "icons/report.svg",
+            Tab::Settings => "icons/settings.svg",
         }
     }
 }
@@ -134,13 +164,19 @@ struct TseckApp {
     edit_stack: String,
     question_input: String,
     qa_history: Vec<QaEntry>,
+    theme: theme::Theme,
+    sidebar_collapsed: bool,
+    undo_stack: Vec<(FieldId, String)>,
+    redo_stack: Vec<(FieldId, String)>,
     status: Option<String>,
     error: Option<String>,
     busy: bool,
 }
 
 impl TseckApp {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let mut error = None;
         let store = match Store::open(Store::default_path()) {
             Ok(store) => store,
@@ -157,6 +193,7 @@ impl TseckApp {
         let members = store.list_members().unwrap_or_default();
         let documents = store.list_documents().unwrap_or_default();
         let settings = store.load_settings().unwrap_or_default();
+        let theme = store.load_theme().unwrap_or_default().theme();
         let active_document = documents
             .first()
             .and_then(|info| store.get_document(info.id).ok().flatten());
@@ -172,7 +209,7 @@ impl TseckApp {
             active_document,
             analysis,
             settings,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             focused_field: None,
             new_role: String::new(),
             new_stack: String::new(),
@@ -181,6 +218,10 @@ impl TseckApp {
             edit_stack: String::new(),
             question_input: String::new(),
             qa_history: Vec::new(),
+            theme,
+            sidebar_collapsed: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             status: None,
             error,
             busy: false,
@@ -216,14 +257,6 @@ impl TseckApp {
         let modifiers = &event.keystroke.modifiers;
         let command = modifiers.platform || modifiers.control;
 
-        if command && key.eq_ignore_ascii_case("v") {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
-                self.field_value_mut(field).push_str(&clean);
-                cx.notify();
-            }
-            return;
-        }
         if command || modifiers.alt {
             return;
         }
@@ -232,6 +265,7 @@ impl TseckApp {
             return;
         }
         if key == "backspace" {
+            self.record_undo(field);
             self.field_value_mut(field).pop();
             cx.notify();
             return;
@@ -245,9 +279,83 @@ impl TseckApp {
             && !typed.is_empty()
             && !typed.chars().any(char::is_control)
         {
+            self.record_undo(field);
             self.field_value_mut(field).push_str(typed);
             cx.notify();
         }
+    }
+
+    fn record_undo(&mut self, field: FieldId) {
+        let snapshot = self.field_value_mut(field).clone();
+        self.undo_stack.push((field, snapshot));
+        if self.undo_stack.len() > 200 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn undo_field(&mut self, cx: &mut Context<Self>) {
+        let Some((field, previous)) = self.undo_stack.pop() else {
+            return;
+        };
+        let current = self.field_value_mut(field).clone();
+        self.redo_stack.push((field, current));
+        *self.field_value_mut(field) = previous;
+        self.focused_field = Some(field);
+        cx.notify();
+    }
+
+    fn redo_field(&mut self, cx: &mut Context<Self>) {
+        let Some((field, next)) = self.redo_stack.pop() else {
+            return;
+        };
+        let current = self.field_value_mut(field).clone();
+        self.undo_stack.push((field, current));
+        *self.field_value_mut(field) = next;
+        self.focused_field = Some(field);
+        cx.notify();
+    }
+
+    fn select_theme(&mut self, id: theme::ThemeId, cx: &mut Context<Self>) {
+        self.theme = id.theme();
+        match self.store.save_theme(id) {
+            Ok(()) => {
+                self.error = None;
+                self.status = Some(format!("Тема: {}", self.theme.name));
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn copy_field(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let Some(field) = self.focused_field else {
+            return;
+        };
+        let text = self.field_value_mut(field).clone();
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if cut {
+            self.record_undo(field);
+            self.field_value_mut(field).clear();
+        }
+        cx.notify();
+    }
+
+    fn paste_field(&mut self, cx: &mut Context<Self>) {
+        let Some(field) = self.focused_field else {
+            return;
+        };
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
+            if !clean.is_empty() {
+                self.record_undo(field);
+                self.field_value_mut(field).push_str(&clean);
+            }
+        }
+        cx.notify();
     }
 
     fn reload_members(&mut self) {
@@ -627,9 +735,9 @@ impl TseckApp {
 
     fn render_header(&self) -> impl IntoElement {
         let dot = if self.busy {
-            theme::WARNING_FG
+            theme::active().warning_fg
         } else {
-            theme::SUCCESS_FG
+            theme::active().success_fg
         };
         div()
             .flex()
@@ -637,9 +745,9 @@ impl TseckApp {
             .justify_between()
             .h(px(56.0))
             .px_5()
-            .bg(rgb(PAPER))
+            .bg(rgb(theme::active().bg_base))
             .border_b_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(theme::active().border_base))
             .child(
                 div()
                     .flex()
@@ -652,8 +760,8 @@ impl TseckApp {
                             .items_center()
                             .justify_center()
                             .rounded(px(theme::RADIUS_ROW))
-                            .bg(rgb(ACCENT))
-                            .text_color(rgb(theme::WHITE))
+                            .bg(rgb(theme::active().accent))
+                            .text_color(rgb(theme::active().on_accent))
                             .font_weight(FontWeight::BOLD)
                             .child("T"),
                     )
@@ -677,11 +785,11 @@ impl TseckApp {
                             .h(px(28.0))
                             .px_3()
                             .rounded(px(theme::RADIUS_ROW))
-                            .bg(rgb(SURFACE))
+                            .bg(rgb(theme::active().bg_layer_01))
                             .border_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(theme::active().border_base))
                             .text_xs()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(theme::active().text_muted))
                             .child(div().size(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
                             .child(self.settings.provider.title()),
                     )
@@ -689,23 +797,72 @@ impl TseckApp {
                         div()
                             .font_family(theme::FONT_MONO)
                             .text_xs()
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(theme::active().text_faint))
                             .child(format!("v{VERSION}")),
                     ),
             )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.sidebar_collapsed;
+        let t = theme::active();
+        let hover_bg = t.bg_layer_01;
+        let icon_idle = t.text_muted;
+        let icon_active = t.text_accent;
         let mut nav = div()
             .flex()
             .flex_col()
             .gap_2()
-            .w(px(220.0))
+            .w(px(if collapsed { 60.0 } else { 220.0 }))
             .h_full()
-            .p_4()
+            .p(if collapsed { px(10.0) } else { px(16.0) })
             .border_r_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(theme::BG_DEEP));
+            .border_color(rgb(t.border_base))
+            .bg(rgb(t.bg_deep));
+
+        let toggle = div()
+            .id("sidebar-toggle")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(34.0))
+            .rounded(px(theme::RADIUS_ROW))
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(hover_bg)))
+            .child(icon(
+                if collapsed {
+                    "icons/panel-open.svg"
+                } else {
+                    "icons/panel-close.svg"
+                },
+                18.0,
+                icon_idle,
+            ))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }));
+
+        let top = if collapsed {
+            div().flex().w_full().justify_center().child(toggle)
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.text_faint))
+                        .child("Разделы"),
+                )
+                .child(toggle)
+        };
+        nav = nav.child(top);
+
         for tab in Tab::ALL {
             let active = self.tab == tab;
             let listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -718,59 +875,102 @@ impl TseckApp {
                 Tab::Team => Some(self.members.len()),
                 _ => None,
             };
-            nav = nav.child(
-                div()
-                    .id(tab.key())
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+            let row_bg = if active { t.bg_layer_01 } else { t.bg_deep };
+            let row_fg = if active { t.text_base } else { t.text_muted };
+            let icon_color = if active { icon_active } else { icon_idle };
+            let active_bg_hover = t.bg_layer_01;
+            let active_fg_hover = t.text_base;
+            let mut row = div()
+                .id(tab.key())
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_3()
+                .rounded(px(theme::RADIUS_ROW))
+                .cursor_pointer()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .bg(rgb(row_bg))
+                .text_color(rgb(row_fg))
+                .hover(move |style| {
+                    style
+                        .bg(rgb(active_bg_hover))
+                        .text_color(rgb(active_fg_hover))
+                })
+                .on_click(listener);
+            if collapsed {
+                row = row.justify_center().size(px(40.0)).mx_auto().child(icon(
+                    tab.icon(),
+                    18.0,
+                    icon_color,
+                ));
+                if let Some(count) = count {
+                    // Keep a subtle count indicator in collapsed mode.
+                    if count > 0 {
+                        row = row.child(
+                            div()
+                                .absolute()
+                                .top(px(3.0))
+                                .right(px(3.0))
+                                .min_w(px(14.0))
+                                .h(px(14.0))
+                                .px(px(3.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(7.0))
+                                .bg(rgb(t.accent))
+                                .text_color(rgb(t.on_accent))
+                                .font_family(theme::FONT_MONO)
+                                .text_xs()
+                                .child(count.to_string()),
+                        );
+                    }
+                }
+            } else {
+                row = row
                     .px_3()
                     .py_2()
-                    .rounded(px(theme::RADIUS_ROW))
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .bg(rgb(if active { SURFACE } else { theme::BG_DEEP }))
-                    .text_color(rgb(if active { INK } else { MUTED }))
-                    .hover(|style| style.bg(rgb(SURFACE)).text_color(rgb(INK)))
-                    .child(tab.title())
+                    .child(icon(tab.icon(), 18.0, icon_color))
+                    .child(div().flex_1().min_w(px(0.0)).child(tab.title()))
                     .when_some(count, |this, count| {
                         this.child(
                             div()
                                 .font_family(theme::FONT_MONO)
                                 .text_xs()
-                                .text_color(rgb(if active { ACCENT_TEXT } else { FAINT }))
+                                .text_color(rgb(if active { t.text_accent } else { t.text_faint }))
                                 .child(count.to_string()),
                         )
-                    })
-                    .on_click(listener),
-            );
+                    });
+            }
+            nav = nav.child(row);
         }
         nav
     }
 
     fn render_footer(&self) -> impl IntoElement {
         let (text, color, dot) = if let Some(error) = &self.error {
-            (error.clone(), theme::DANGER_FG, theme::DANGER_FG)
+            (
+                error.clone(),
+                theme::active().danger_fg,
+                theme::active().danger_fg,
+            )
         } else if self.busy {
             (
                 self.status
                     .clone()
                     .unwrap_or_else(|| "Выполняется…".to_string()),
-                theme::WARNING_FG,
-                theme::WARNING_FG,
+                theme::active().warning_fg,
+                theme::active().warning_fg,
             )
         } else {
             (
                 self.status.clone().unwrap_or_default(),
-                MUTED,
-                theme::SUCCESS_FG,
+                theme::active().text_muted,
+                theme::active().success_fg,
             )
         };
         div()
@@ -780,8 +980,8 @@ impl TseckApp {
             .h(px(34.0))
             .px_5()
             .border_t_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(theme::BG_DEEP))
+            .border_color(rgb(theme::active().border_base))
+            .bg(rgb(theme::active().bg_deep))
             .child(div().size(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
             .child(
                 div()
@@ -824,17 +1024,19 @@ impl TseckApp {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_4()
                         .p_5()
-                        .bg(rgb(SURFACE))
+                        .bg(rgb(theme::active().bg_layer_01))
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(theme::active().border_base))
                         .rounded(px(RADIUS_ROW))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(0.0))
+                                .min_w(px(220.0))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -842,7 +1044,7 @@ impl TseckApp {
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(theme::active().text_muted))
                                         .child(format!(
                                             "{} · {}",
                                             document.format.to_uppercase(),
@@ -863,7 +1065,7 @@ impl TseckApp {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme::active().text_muted))
                         .child(format!(
                             "Коннектор: {}. Документ уже разобран; анализ рассчитает часы по направлениям, риски и несоответствия профилю.",
                             self.settings.provider.title()
@@ -875,6 +1077,7 @@ impl TseckApp {
         page.child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_4()
                 .child(kpi_card(
                     "Трудозатраты",
@@ -905,18 +1108,19 @@ impl TseckApp {
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_4()
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(220.0))
                         .flex()
                         .flex_col()
                         .gap_3()
                         .p_5()
-                        .bg(rgb(SURFACE))
+                        .bg(rgb(theme::active().bg_layer_01))
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(theme::active().border_base))
                         .rounded(px(RADIUS_PANEL))
                         .child(
                             div()
@@ -928,7 +1132,7 @@ impl TseckApp {
                             this.child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(theme::active().text_muted))
                                     .child("Явных рисков не найдено"),
                             )
                         })
@@ -937,14 +1141,14 @@ impl TseckApp {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(220.0))
                         .flex()
                         .flex_col()
                         .gap_3()
                         .p_5()
-                        .bg(rgb(SURFACE))
+                        .bg(rgb(theme::active().bg_layer_01))
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(theme::active().border_base))
                         .rounded(px(RADIUS_PANEL))
                         .child(
                             div()
@@ -956,7 +1160,7 @@ impl TseckApp {
                             this.child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(theme::active().text_muted))
                                     .child("Профиль покрывает требования"),
                             )
                         })
@@ -995,7 +1199,7 @@ impl TseckApp {
             docs = docs.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme::active().text_muted))
                     .child("Загруженных документов пока нет"),
             );
         }
@@ -1007,32 +1211,58 @@ impl TseckApp {
                 .is_some_and(|doc| doc.id == id);
             docs = docs.child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_4()
+                    .gap_3()
                     .px_4()
                     .py_3()
                     .rounded(px(RADIUS_PANEL))
                     .border_1()
-                    .border_color(rgb(if is_active { ACCENT } else { LINE }))
-                    .bg(rgb(if is_active { PAPER } else { WHITE }))
+                    .border_color(rgb(if is_active {
+                        theme::active().accent
+                    } else {
+                        theme::active().border_base
+                    }))
+                    .bg(rgb(if is_active {
+                        theme::active().bg_base
+                    } else {
+                        theme::active().bg_input
+                    }))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
                             .flex_1()
-                            .child(div().text_sm().child(info.name.clone()))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                "{} · {}",
-                                info.format.to_uppercase(),
-                                document_date_label(&info.created_at)
-                            ))),
+                            .min_w(px(180.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .whitespace_normal()
+                                    .text_sm()
+                                    .child(info.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::active().text_muted))
+                                    .child(format!(
+                                        "{} · {}",
+                                        info.format.to_uppercase(),
+                                        document_date_label(&info.created_at)
+                                    )),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_none()
+                            .flex_wrap()
                             .gap_3()
                             .child(ui_button(
                                 id_key("doc-open", id),
@@ -1058,36 +1288,56 @@ impl TseckApp {
 
         page.child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_5()
-                .p_6()
-                .bg(rgb(SURFACE))
+                .gap_4()
+                .p_5()
+                .bg(rgb(theme::active().bg_layer_01))
                 .border_1()
                 .border_dashed()
-                .border_color(rgb(theme::BORDER_STRONG))
+                .border_color(rgb(theme::active().border_strong))
                 .rounded(px(RADIUS_PANEL))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .flex_1()
+                        .min_w(px(200.0))
                         .child(
                             div()
                                 .text_lg()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(ACCENT_TEXT))
+                                .text_color(rgb(theme::active().text_accent))
+                                .whitespace_normal()
                                 .child("Перетащите ТЗ сюда"),
                         )
-                        .child(div().text_sm().text_color(rgb(MUTED)).child(
-                            "Файл остаётся на этом устройстве. Поддерживаются PDF с текстовым слоем, DOCX, Markdown, HTML и текст.",
-                        ))
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(
-                            "Сканы (PDF без текстового слоя) пока не поддерживаются",
-                        )),
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .whitespace_normal()
+                                .text_sm()
+                                .text_color(rgb(theme::active().text_muted))
+                                .child(
+                                    "Файл остаётся на этом устройстве. Поддерживаются PDF с текстовым слоем, DOCX, Markdown, HTML и текст.",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(rgb(theme::active().text_muted))
+                                .child("Сканы (PDF без текстового слоя) пока не поддерживаются"),
+                        ),
                 )
-                .child(choose)
+                .child(div().flex_none().child(choose))
                 .on_drop(drop_listener),
         )
         .child(div().text_sm().child("Загруженные документы"))
@@ -1098,42 +1348,52 @@ impl TseckApp {
                 .flex_col()
                 .gap_3()
                 .p_5()
-                .bg(rgb(SURFACE))
+                .bg(rgb(theme::active().bg_layer_01))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(theme::active().border_base))
                 .rounded(px(RADIUS_PANEL))
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(180.0))
+                                .whitespace_normal()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("Активный документ: {}", document.name)),
                         )
-                        .child(ui_button(
-                            "doc-analyze",
-                            "Анализировать",
-                            true,
-                            self.busy,
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
-                        )),
+                        .child(
+                            div().flex_none().child(ui_button(
+                                "doc-analyze",
+                                "Анализировать",
+                                true,
+                                self.busy,
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
+                            )),
+                        ),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme::active().text_muted))
                         .child("Текст документа"),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .p_3()
-                        .bg(rgb(WHITE))
+                        .bg(rgb(theme::active().bg_input))
                         .rounded(px(RADIUS_ROW))
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(theme::active().border_base))
+                        .whitespace_normal()
                         .text_xs()
                         .child(document::truncate_chars(document.markdown.trim(), 1400)),
                 )
@@ -1175,9 +1435,9 @@ impl TseckApp {
                 .flex_col()
                 .gap_3()
                 .p_5()
-                .bg(rgb(SURFACE))
+                .bg(rgb(theme::active().bg_layer_01))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(theme::active().border_base))
                 .rounded(px(RADIUS_PANEL))
                 .child(
                     div()
@@ -1192,7 +1452,7 @@ impl TseckApp {
                                 .whitespace_normal()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(INK))
+                                .text_color(rgb(theme::active().text_base))
                                 .child(format!("Вопрос: {}", entry.question)),
                         )
                         .child(
@@ -1200,7 +1460,7 @@ impl TseckApp {
                                 .flex_none()
                                 .font_family(theme::FONT_MONO)
                                 .text_xs()
-                                .text_color(rgb(FAINT))
+                                .text_color(rgb(theme::active().text_faint))
                                 .child(entry.document_name.clone()),
                         ),
                 )
@@ -1210,7 +1470,7 @@ impl TseckApp {
                         .min_w(px(0.0))
                         .whitespace_normal()
                         .text_sm()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme::active().text_muted))
                         .child(entry.answer.answer.clone()),
                 );
             for citation in entry.answer.citations.iter().take(4) {
@@ -1223,7 +1483,7 @@ impl TseckApp {
                     .gap_2()
                     .font_family(theme::FONT_MONO)
                     .text_xs()
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(theme::active().text_faint))
                     .child(if entry.answer.used_llm {
                         "Ответ модели по фрагментам ТЗ"
                     } else {
@@ -1237,7 +1497,7 @@ impl TseckApp {
                         .min_w(px(0.0))
                         .whitespace_normal()
                         .text_xs()
-                        .text_color(rgb(RISK_MEDIUM))
+                        .text_color(rgb(theme::active().warning_fg))
                         .child(warning.clone()),
                 );
             }
@@ -1249,20 +1509,21 @@ impl TseckApp {
                 .flex_col()
                 .gap_4()
                 .p_5()
-                .bg(rgb(SURFACE))
+                .bg(rgb(theme::active().bg_layer_01))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(theme::active().border_base))
                 .rounded(px(RADIUS_PANEL))
                 .child(
                     div()
                         .font_family(theme::FONT_MONO)
                         .text_xs()
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(theme::active().text_faint))
                         .child(format!("Документ: {}", document.name)),
                 )
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_end()
                         .gap_4()
                         .child(ui_field(
@@ -1276,9 +1537,14 @@ impl TseckApp {
                         ))
                         .child(div().flex_none().child(ask_button)),
                 )
-                .child(div().text_xs().text_color(rgb(FAINT)).child(
-                    "Enter — задать вопрос. Ответ строится только по выбранному документу.",
-                )),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::active().text_faint))
+                        .child(
+                            "Enter — задать вопрос. Ответ строится только по выбранному документу.",
+                        ),
+                ),
         )
         .child(
             div()
@@ -1289,7 +1555,7 @@ impl TseckApp {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(theme::active().text_faint))
                         .child("История вопросов"),
                 )
                 .child(history),
@@ -1315,13 +1581,14 @@ impl TseckApp {
                     .flex_col()
                     .gap_4()
                     .p_5()
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(theme::active().bg_layer_01))
                     .border_1()
-                    .border_color(rgb(ACCENT))
+                    .border_color(rgb(theme::active().accent))
                     .rounded(px(RADIUS_PANEL))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_4()
                             .child(ui_field(
                                 cx,
@@ -1372,9 +1639,9 @@ impl TseckApp {
                     .justify_between()
                     .gap_4()
                     .p_5()
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(theme::active().bg_layer_01))
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(theme::active().border_base))
                     .rounded(px(RADIUS_ROW))
                     .child(
                         div()
@@ -1387,7 +1654,7 @@ impl TseckApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(theme::active().text_muted))
                                     .child(member.stack.clone()),
                             ),
                     )
@@ -1428,9 +1695,9 @@ impl TseckApp {
                 .flex_col()
                 .gap_4()
                 .p_5()
-                .bg(rgb(SURFACE))
+                .bg(rgb(theme::active().bg_layer_01))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(theme::active().border_base))
                 .rounded(px(RADIUS_PANEL))
                 .child(
                     div()
@@ -1471,6 +1738,115 @@ impl TseckApp {
         )
     }
 
+    fn render_theme_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::active();
+        let mut cards = div().flex().flex_wrap().gap_3().w_full();
+        for id in theme::ThemeId::ALL {
+            let preview = id.theme();
+            let selected = self.theme.id == id;
+            let listener =
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.select_theme(id, cx));
+            let card_bg = t.bg_layer_01;
+            let card_hover = t.bg_layer_02;
+            let mut swatches = div().flex().items_center().gap_2();
+            for color in [
+                preview.bg_base,
+                preview.bg_layer_01,
+                preview.accent,
+                preview.text_base,
+            ] {
+                swatches = swatches.child(
+                    div()
+                        .size(px(16.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(color))
+                        .border_1()
+                        .border_color(rgb(preview.border_base)),
+                );
+            }
+            let mut card = div()
+                .id(format!("theme-{}", id.key()))
+                .w(px(172.0))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(RADIUS_PANEL))
+                .border_1()
+                .border_color(rgb(if selected {
+                    t.text_accent
+                } else {
+                    t.border_base
+                }))
+                .bg(rgb(card_bg))
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(card_hover)))
+                .child(swatches)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text_base))
+                                .child(preview.name),
+                        )
+                        .when(selected, |this| {
+                            this.child(icon("icons/check.svg", 14.0, t.text_accent))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(t.text_faint))
+                        .child(if preview.dark {
+                            "Тёмная"
+                        } else {
+                            "Светлая"
+                        }),
+                )
+                .on_click(listener);
+            if selected {
+                card = card.border_color(rgb(t.text_accent));
+            }
+            cards = cards.child(card);
+        }
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .rounded(px(RADIUS_PANEL))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Оформление"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(t.text_muted))
+                            .child("Тема применяется сразу и сохраняется на этом устройстве"),
+                    ),
+            )
+            .child(cards)
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = page_column("Настройки", "Способ расчёта оценки и подключение модели");
         let mut providers = div().flex().flex_wrap().gap_3();
@@ -1498,7 +1874,7 @@ impl TseckApp {
                 body = body.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme::active().text_muted))
                         .child("Оценка по ключевым словам, объёму и сложности. Работает без интернета и ключей — подходит как базовая или запасная, если модель недоступна."),
                 );
             }
@@ -1516,6 +1892,7 @@ impl TseckApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_4()
                             .child(ui_field(
                                 cx,
@@ -1542,7 +1919,7 @@ impl TseckApp {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(theme::active().text_muted))
                             .child("Использует установленный `opencode` и ваши настроенные в нём провайдеры и модели. Авторизуйтесь в opencode; при необходимости путь к программе можно задать переменной TSCEK_OPENCODE_BIN."),
                     )
                     .child(ui_field(
@@ -1560,7 +1937,7 @@ impl TseckApp {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(theme::active().text_muted))
                             .child("Использует вход в ChatGPT по подписке (Plus/Pro/Team) через установленный `codex`. Выполните вход в аккаунт; при необходимости путь к программе можно задать переменной TSCEK_CODEX_BIN."),
                     )
                     .child(ui_field(
@@ -1581,22 +1958,24 @@ impl TseckApp {
             self.busy,
             cx.listener(|this, _: &ClickEvent, _, cx| this.save_settings(cx)),
         )));
-        page.child(providers).child(
+        page.child(self.render_theme_section(cx))
+            .child(providers)
+            .child(
             div()
                 .flex()
                 .flex_col()
                 .gap_4()
                 .p_5()
-                .bg(rgb(SURFACE))
+                .bg(rgb(theme::active().bg_layer_01))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(theme::active().border_base))
                 .rounded(px(RADIUS_PANEL))
                 .child(body),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme::active().text_muted))
                 .child("Секреты не отправляются в отчёт и не покидают устройство, кроме прямого запроса к выбранному вами API. Для opencode/ChatGPT запросы идут через локальные CLI."),
         )
     }
@@ -1611,50 +1990,53 @@ impl TseckApp {
         };
         let mut directions = div().flex().flex_col().gap_3();
         for item in &report.directions {
-            directions =
-                directions.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(div().w(px(88.0)).text_sm().child(item.direction.title()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(8.0))
-                                .bg(rgb(theme::BG_LAYER_02))
-                                .rounded(px(4.0))
-                                .child(div().h(px(8.0)).rounded(px(4.0)).bg(rgb(ACCENT)).w(
-                                    relative(
+            directions = directions.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().w(px(88.0)).text_sm().child(item.direction.title()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(8.0))
+                            .bg(rgb(theme::active().bg_layer_02))
+                            .rounded(px(4.0))
+                            .child(
+                                div()
+                                    .h(px(8.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(theme::active().accent))
+                                    .w(relative(
                                         (item.hours / report.total_hours.max(0.1)).clamp(0.0, 1.0),
-                                    ),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w(px(64.0))
-                                .text_sm()
-                                .child(format!("{:.1} ч", item.hours)),
-                        )
-                        .child(
-                            div()
-                                .w(px(100.0))
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(format!(
-                                    "{:.0}% · {} тр.",
-                                    item.confidence * 100.0,
-                                    item.requirement_count
-                                )),
-                        ),
-                );
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .text_sm()
+                            .child(format!("{:.1} ч", item.hours)),
+                    )
+                    .child(
+                        div()
+                            .w(px(100.0))
+                            .text_xs()
+                            .text_color(rgb(theme::active().text_muted))
+                            .child(format!(
+                                "{:.0}% · {} тр.",
+                                item.confidence * 100.0,
+                                item.requirement_count
+                            )),
+                    ),
+            );
         }
         let mut risks = div().flex().flex_col().gap_3();
         if report.risks.is_empty() {
             risks = risks.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme::active().text_muted))
                     .child("Риски не обнаружены"),
             );
         }
@@ -1666,7 +2048,7 @@ impl TseckApp {
             mismatches = mismatches.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme::active().text_muted))
                     .child("Несоответствий профилю нет"),
             );
         }
@@ -1680,7 +2062,7 @@ impl TseckApp {
                 warnings = warnings.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(RISK_MEDIUM))
+                        .text_color(rgb(theme::active().warning_fg))
                         .child(warning.clone()),
                 );
             }
@@ -1688,12 +2070,17 @@ impl TseckApp {
 
         page.child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_4()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(220.0))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -1701,14 +2088,23 @@ impl TseckApp {
                             div()
                                 .text_lg()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_normal()
                                 .child(report.document_name.clone()),
                         )
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::active().text_muted))
+                                .child(format!(
                                     "{} · {} · {}",
                                     report.provider,
-                                    report.generated_at.get(..19).unwrap_or(&report.generated_at),
+                                    report
+                                        .generated_at
+                                        .get(..19)
+                                        .unwrap_or(&report.generated_at),
                                     document_date_label(&report.generated_at)
-                                )))
+                                )),
+                        )
                         .child(div().text_sm().child(report.summary.clone())),
                 )
                 .child(ui_button(
@@ -1725,9 +2121,9 @@ impl TseckApp {
                 .flex_col()
                 .gap_4()
                 .p_5()
-                .bg(rgb(SURFACE))
+                .bg(rgb(theme::active().bg_layer_01))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(theme::active().border_base))
                 .rounded(px(RADIUS_PANEL))
                 .child(
                     div()
@@ -1739,7 +2135,7 @@ impl TseckApp {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme::active().text_muted))
                         .child(report.probability_formula.clone()),
                 ),
         )
@@ -1751,16 +2147,55 @@ impl TseckApp {
 
 impl Render for TseckApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::set_active(self.theme);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(PAPER))
-            .text_color(rgb(INK))
+            .bg(rgb(theme::active().bg_base))
+            .text_color(rgb(theme::active().text_base))
             .font_family(theme::FONT_UI)
             .text_sm()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.tab = Tab::Settings;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowDashboard, _, cx| {
+                this.tab = Tab::Dashboard;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowDocuments, _, cx| {
+                this.tab = Tab::Documents;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowQa, _, cx| {
+                this.tab = Tab::Qa;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowTeam, _, cx| {
+                this.tab = Tab::Team;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowReport, _, cx| {
+                this.tab = Tab::Report;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowSettings, _, cx| {
+                this.tab = Tab::Settings;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CopyField, _, cx| this.copy_field(false, cx)))
+            .on_action(cx.listener(|this, _: &CutField, _, cx| this.copy_field(true, cx)))
+            .on_action(cx.listener(|this, _: &PasteField, _, cx| this.paste_field(cx)))
+            .on_action(cx.listener(|_, _: &SelectAllField, _, _| {}))
+            .on_action(cx.listener(|this, _: &UndoField, _, cx| this.undo_field(cx)))
+            .on_action(cx.listener(|this, _: &RedoField, _, cx| this.redo_field(cx)))
             .child(self.render_header())
             .child(
                 div()
@@ -1774,7 +2209,7 @@ impl Render for TseckApp {
                             .flex_1()
                             .min_w(px(0.0))
                             .h_full()
-                            .bg(rgb(PAPER))
+                            .bg(rgb(theme::active().bg_base))
                             .overflow_y_scroll()
                             .child(self.render_tab(cx)),
                     ),
@@ -1869,60 +2304,93 @@ fn safe_stem(name: &str) -> String {
     }
 }
 
+fn icon(path: &'static str, size: f32, color: u32) -> impl IntoElement {
+    svg()
+        .path(SharedString::from(path))
+        .size(px(size))
+        .text_color(rgb(color))
+}
+
 fn page_column(title: &'static str, subtitle: &'static str) -> gpui::Div {
-    div().flex().flex_col().gap_4().p_6().child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(div().text_xs().text_color(rgb(MUTED)).child(subtitle)),
-    )
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_5()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_normal()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(theme::active().text_muted))
+                        .child(subtitle),
+                ),
+        )
 }
 
 fn empty_state(title: &'static str, detail: &'static str) -> gpui::Div {
     div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
         .gap_2()
         .p_6()
         .items_center()
         .justify_center()
-        .bg(rgb(SURFACE))
+        .bg(rgb(theme::active().bg_layer_01))
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(theme::active().border_base))
         .rounded(px(RADIUS_PANEL))
         .child(
             div()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_normal()
                 .child(title),
         )
-        .child(div().text_xs().text_color(rgb(MUTED)).child(detail))
+        .child(
+            div()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(theme::active().text_muted))
+                .child(detail),
+        )
 }
 
 fn kpi_card(label: &'static str, value: &str, hint: &str) -> impl IntoElement {
     div()
         .flex_1()
-        .min_w(px(0.0))
+        .min_w(px(150.0))
         .flex()
         .flex_col()
         .gap_2()
         .p_5()
-        .bg(rgb(SURFACE))
+        .bg(rgb(theme::active().bg_layer_01))
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(theme::active().border_base))
         .rounded(px(RADIUS_PANEL))
         .child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(FAINT))
+                .text_color(rgb(theme::active().text_faint))
                 .child(label),
         )
         .child(
@@ -1935,7 +2403,7 @@ fn kpi_card(label: &'static str, value: &str, hint: &str) -> impl IntoElement {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme::active().text_muted))
                 .child(hint.to_string()),
         )
 }
@@ -1952,9 +2420,9 @@ fn hours_chart(report: &AnalysisReport) -> impl IntoElement {
         .flex_col()
         .gap_4()
         .p_5()
-        .bg(rgb(SURFACE))
+        .bg(rgb(theme::active().bg_layer_01))
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(theme::active().border_base))
         .rounded(px(RADIUS_PANEL))
         .child(
             div()
@@ -1980,14 +2448,14 @@ fn hours_chart(report: &AnalysisReport) -> impl IntoElement {
                     div()
                         .w(px(84.0))
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme::active().text_muted))
                         .child(direction.title()),
                 )
                 .child(
                     div()
                         .flex_1()
                         .h(px(8.0))
-                        .bg(rgb(theme::BG_LAYER_02))
+                        .bg(rgb(theme::active().bg_layer_02))
                         .rounded(px(4.0))
                         .child(
                             div()
@@ -1996,7 +2464,7 @@ fn hours_chart(report: &AnalysisReport) -> impl IntoElement {
                                 .bg(rgb(if hours > 0.0 {
                                     theme::direction_color(direction)
                                 } else {
-                                    theme::BG_LAYER_03
+                                    theme::active().bg_layer_03
                                 }))
                                 .w(relative(pct)),
                         ),
@@ -2005,7 +2473,7 @@ fn hours_chart(report: &AnalysisReport) -> impl IntoElement {
                     div()
                         .w(px(68.0))
                         .text_xs()
-                        .text_color(rgb(INK))
+                        .text_color(rgb(theme::active().text_base))
                         .font_family(theme::FONT_MONO)
                         .child(format!("{hours:.1} ч")),
                 )
@@ -2013,7 +2481,7 @@ fn hours_chart(report: &AnalysisReport) -> impl IntoElement {
                     div()
                         .w(px(116.0))
                         .text_xs()
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(theme::active().text_faint))
                         .font_family(theme::FONT_MONO)
                         .child(format!("{count} тр · {:.0}%", confidence * 100.0)),
                 ),
@@ -2030,15 +2498,15 @@ fn risk_section(title: &'static str, body: impl IntoElement) -> impl IntoElement
         .flex_col()
         .gap_3()
         .p_5()
-        .bg(rgb(SURFACE))
+        .bg(rgb(theme::active().bg_layer_01))
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(theme::active().border_base))
         .rounded(px(RADIUS_PANEL))
         .child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(FAINT))
+                .text_color(rgb(theme::active().text_faint))
                 .child(title),
         )
         .child(body)
@@ -2074,7 +2542,7 @@ fn risk_card(risk: &RiskItem) -> impl IntoElement {
                         .px_2()
                         .py_1()
                         .rounded(px(4.0))
-                        .bg(rgb(theme::BG_DEEP))
+                        .bg(rgb(theme::active().bg_deep))
                         .font_family(theme::FONT_MONO)
                         .text_xs()
                         .text_color(rgb(fg))
@@ -2084,7 +2552,7 @@ fn risk_card(risk: &RiskItem) -> impl IntoElement {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme::active().text_muted))
                 .child(risk.detail.clone()),
         );
     for citation in risk.citations.iter().take(3) {
@@ -2102,9 +2570,9 @@ fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
         .flex_col()
         .gap_3()
         .p_4()
-        .bg(rgb(theme::BG_LAYER_02))
+        .bg(rgb(theme::active().bg_layer_02))
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(theme::active().border_base))
         .rounded(px(RADIUS_ROW))
         .child(
             div()
@@ -2123,7 +2591,7 @@ fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
                         .px_2()
                         .py_1()
                         .rounded(px(4.0))
-                        .bg(rgb(theme::WARNING_BG))
+                        .bg(rgb(theme::active().warning_bg()))
                         .font_family(theme::FONT_MONO)
                         .text_xs()
                         .text_color(rgb(fg))
@@ -2133,14 +2601,19 @@ fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme::active().text_muted))
                 .child(mismatch.detail.clone()),
         );
     if !mismatch.missing_skills.is_empty() {
-        card = card.child(div().text_xs().text_color(rgb(INK)).child(format!(
-            "Не указано в профиле: {}",
-            mismatch.missing_skills.join(", ")
-        )));
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::active().text_base))
+                .child(format!(
+                    "Не указано в профиле: {}",
+                    mismatch.missing_skills.join(", ")
+                )),
+        );
     }
     for citation in mismatch.citations.iter().take(2) {
         card = card.child(citation_line(citation));
@@ -2159,14 +2632,14 @@ fn citation_line(citation: &Citation) -> impl IntoElement {
                 .flex_1()
                 .min_w(px(0.0))
                 .whitespace_normal()
-                .text_color(rgb(FAINT))
+                .text_color(rgb(theme::active().text_faint))
                 .child(format!("«{}»", citation.quote)),
         )
         .child(
             div()
                 .flex_none()
                 .font_family(theme::FONT_MONO)
-                .text_color(rgb(ACCENT_TEXT))
+                .text_color(rgb(theme::active().text_accent))
                 .child(citation.anchor_label()),
         )
 }
@@ -2185,8 +2658,17 @@ fn qa_hints() -> impl IntoElement {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().text_color(rgb(ACCENT_TEXT)).child("→"))
-                .child(div().text_sm().text_color(rgb(MUTED)).child(hint)),
+                .child(
+                    div()
+                        .text_color(rgb(theme::active().text_accent))
+                        .child("→"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(theme::active().text_muted))
+                        .child(hint),
+                ),
         );
     }
     div()
@@ -2196,10 +2678,10 @@ fn qa_hints() -> impl IntoElement {
         .flex_col()
         .gap_4()
         .p_5()
-        .bg(rgb(SURFACE))
+        .bg(rgb(theme::active().bg_layer_01))
         .border_1()
         .border_dashed()
-        .border_color(rgb(theme::BORDER_STRONG))
+        .border_color(rgb(theme::active().border_strong))
         .rounded(px(RADIUS_PANEL))
         .child(
             div()
@@ -2213,7 +2695,7 @@ fn qa_hints() -> impl IntoElement {
                 .min_w(px(0.0))
                 .whitespace_normal()
                 .text_xs()
-                .text_color(rgb(FAINT))
+                .text_color(rgb(theme::active().text_faint))
                 .child("Задайте вопрос своими словами. Приложение найдёт подходящие пункты в ТЗ и покажет ответ с цитатами — или честно скажет, если в документе об этом ничего нет."),
         )
         .child(list)
@@ -2237,21 +2719,22 @@ fn ui_field(
         this.focus_field(field, window, cx);
     });
     let (shown, shown_color) = if value.is_empty() {
-        (placeholder.to_string(), FAINT)
+        (placeholder.to_string(), theme::active().text_faint)
     } else {
-        (value.to_string(), INK)
+        (value.to_string(), theme::active().text_base)
     };
     let mut wrapper = div()
         .flex()
         .flex_col()
         .gap_1()
         .flex_1()
-        .min_w(px(180.0))
+        .min_w(px(160.0))
         .child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(FAINT))
+                .text_color(rgb(theme::active().text_faint))
+                .whitespace_normal()
                 .child(label),
         )
         .child(
@@ -2261,9 +2744,13 @@ fn ui_field(
                 .min_h(px(36.0))
                 .px_4()
                 .py_2()
-                .bg(rgb(WHITE))
+                .bg(rgb(theme::active().bg_input))
                 .border_1()
-                .border_color(rgb(if focused { theme::TEXT_ACCENT } else { LINE }))
+                .border_color(rgb(if focused {
+                    theme::active().text_accent
+                } else {
+                    theme::active().border_base
+                }))
                 .rounded(px(RADIUS_ROW))
                 .text_sm()
                 .text_color(rgb(shown_color))
@@ -2272,7 +2759,15 @@ fn ui_field(
                 .on_click(listener),
         );
     if let Some(hint) = hint {
-        wrapper = wrapper.child(div().text_xs().text_color(rgb(FAINT)).child(hint));
+        wrapper = wrapper.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(theme::active().text_faint))
+                .child(hint),
+        );
     }
     wrapper
 }
@@ -2296,13 +2791,15 @@ fn ui_button(
         .text_sm()
         .font_weight(FontWeight::MEDIUM);
     if primary {
-        button = button.bg(rgb(ACCENT)).text_color(rgb(theme::WHITE));
+        button = button
+            .bg(rgb(theme::active().accent))
+            .text_color(rgb(theme::active().on_accent));
     } else {
         button = button
-            .bg(rgb(SURFACE))
+            .bg(rgb(theme::active().bg_layer_01))
             .border_1()
-            .border_color(rgb(LINE))
-            .text_color(rgb(INK));
+            .border_color(rgb(theme::active().border_base))
+            .text_color(rgb(theme::active().text_base));
     }
     if disabled {
         button = button.opacity(0.45);
@@ -2311,11 +2808,11 @@ fn ui_button(
             .cursor_pointer()
             .hover(move |style| {
                 if primary {
-                    style.bg(rgb(theme::ACCENT_HOVER))
+                    style.bg(rgb(theme::active().accent_hover))
                 } else {
                     style
-                        .bg(rgb(theme::BG_LAYER_02))
-                        .border_color(rgb(theme::BORDER_STRONG))
+                        .bg(rgb(theme::active().bg_layer_02))
+                        .border_color(rgb(theme::active().border_strong))
                 }
             })
             .on_click(handler);
@@ -2323,26 +2820,215 @@ fn ui_button(
     button.child(label)
 }
 
+struct AboutView {
+    theme: theme::Theme,
+}
+
+impl Render for AboutView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        theme::set_active(self.theme);
+        let t = self.theme;
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .bg(rgb(t.bg_base))
+            .text_color(rgb(t.text_base))
+            .font_family(theme::FONT_UI)
+            .child(
+                div()
+                    .size(px(56.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(theme::RADIUS_PANEL))
+                    .bg(rgb(t.accent))
+                    .text_color(rgb(t.on_accent))
+                    .font_weight(FontWeight::BOLD)
+                    .text_xl()
+                    .child("T"),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("TSeck"),
+            )
+            .child(
+                div()
+                    .font_family(theme::FONT_MONO)
+                    .text_xs()
+                    .text_color(rgb(t.text_faint))
+                    .child(format!("Версия {VERSION}")),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_sm()
+                    .text_color(rgb(t.text_muted))
+                    .child("Анализ технических заданий: оценка сроков, риски и отчёт PDF."),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(t.text_faint))
+                    .child("© 2026 TSeck · Apache-2.0"),
+            )
+    }
+}
+
+fn open_about_window(cx: &mut App) {
+    let t = theme::active();
+    let bounds = Bounds::centered(None, size(px(420.0), px(320.0)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("О TSeck".into()),
+                ..Default::default()
+            }),
+            app_id: Some("ru.tseck.app".to_string()),
+            ..Default::default()
+        },
+        move |_window, cx| cx.new(|_| AboutView { theme: t }),
+    )
+    .detach_and_log_err(cx);
+}
+
+fn open_main_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("TSeck".into()),
+                ..Default::default()
+            }),
+            app_id: Some("ru.tseck.app".to_string()),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| TseckApp::new(window, cx)),
+    )
+    .detach_and_log_err(cx);
+}
+
+fn app_menus() -> Vec<Menu> {
+    vec![
+        Menu::new("TSeck").items([
+            MenuItem::action("О TSeck", AboutApp),
+            MenuItem::separator(),
+            MenuItem::action("Настройки…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Скрыть TSeck", HideApp),
+            MenuItem::action("Скрыть остальные", HideOtherApps),
+            MenuItem::action("Показать все", ShowAllApps),
+            MenuItem::separator(),
+            MenuItem::action("Завершить TSeck", QuitApp),
+        ]),
+        Menu::new("Файл").items([MenuItem::action("Закрыть окно", CloseWindow)]),
+        Menu::new("Правка").items([
+            MenuItem::action("Отменить", UndoField),
+            MenuItem::action("Повторить", RedoField),
+            MenuItem::separator(),
+            MenuItem::os_action("Вырезать", CutField, OsAction::Cut),
+            MenuItem::os_action("Копировать", CopyField, OsAction::Copy),
+            MenuItem::os_action("Вставить", PasteField, OsAction::Paste),
+            MenuItem::os_action("Выбрать всё", SelectAllField, OsAction::SelectAll),
+        ]),
+        Menu::new("Вид").items([
+            MenuItem::action("Дашборд", ShowDashboard),
+            MenuItem::action("Документы", ShowDocuments),
+            MenuItem::action("Вопросы по ТЗ", ShowQa),
+            MenuItem::action("Команда", ShowTeam),
+            MenuItem::action("Отчёт", ShowReport),
+            MenuItem::action("Настройки", ShowSettings),
+            MenuItem::separator(),
+            MenuItem::action("Свернуть / развернуть панель", ToggleSidebar),
+            MenuItem::separator(),
+            MenuItem::action("Во весь экран", ToggleFullscreen),
+        ]),
+        Menu::new("Окно").items([
+            MenuItem::action("Свернуть", MinimizeWindow),
+            MenuItem::action("Изменить масштаб", ZoomWindow),
+        ]),
+    ]
+}
+
+fn register_actions(cx: &mut App) {
+    cx.on_action(|_: &QuitApp, cx| cx.quit());
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &AboutApp, cx| open_about_window(cx));
+    cx.on_action(|_: &MinimizeWindow, cx| {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, _| window.minimize_window());
+        }
+    });
+    cx.on_action(|_: &ZoomWindow, cx| {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, _| window.zoom_window());
+        }
+    });
+    cx.on_action(|_: &CloseWindow, cx| {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    cx.on_action(|_: &ToggleFullscreen, cx| {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
+        }
+    });
+}
+
+fn bind_app_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-alt-h", HideOtherApps, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-1", ShowDashboard, None),
+        KeyBinding::new("cmd-2", ShowDocuments, None),
+        KeyBinding::new("cmd-3", ShowQa, None),
+        KeyBinding::new("cmd-4", ShowTeam, None),
+        KeyBinding::new("cmd-5", ShowReport, None),
+        KeyBinding::new("cmd-6", ShowSettings, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
+        KeyBinding::new("cmd-z", UndoField, None),
+        KeyBinding::new("cmd-shift-z", RedoField, None),
+        KeyBinding::new("cmd-c", CopyField, None),
+        KeyBinding::new("cmd-x", CutField, None),
+        KeyBinding::new("cmd-v", PasteField, None),
+        KeyBinding::new("cmd-a", SelectAllField, None),
+    ]);
+}
+
 /// Open the TSeck dashboard window.
 pub fn run() {
-    application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx: &mut App| {
-            theme::install_fonts(cx);
-            let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("TSeck — аудитор ТЗ".into()),
-                        ..Default::default()
-                    }),
-                    app_id: Some("ru.tseck.app".to_string()),
-                    ..Default::default()
-                },
-                |_window, cx| cx.new(TseckApp::new),
-            )
-            .detach_and_log_err(cx);
-            cx.activate(true);
-        });
+    let app = application()
+        .with_assets(crate::assets::Assets)
+        .with_quit_mode(QuitMode::Default);
+    app.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            open_main_window(cx);
+        }
+    });
+    app.run(|cx: &mut App| {
+        theme::install_fonts(cx);
+        register_actions(cx);
+        bind_app_keys(cx);
+        cx.set_menus(app_menus());
+        open_main_window(cx);
+        cx.activate(true);
+    });
 }

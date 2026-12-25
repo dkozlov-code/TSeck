@@ -85,6 +85,18 @@ fn sqlite_store_keeps_profile_settings_documents_and_analysis() {
     assert_eq!(loaded.provider, LlmProvider::OpenAi);
     assert_eq!(loaded.openai_base_url, "http://localhost:11434/v1");
 
+    assert_eq!(
+        store.load_theme().expect("load default theme"),
+        tseck::theme::ThemeId::OneDarkPro
+    );
+    store
+        .save_theme(tseck::theme::ThemeId::Nord)
+        .expect("save theme");
+    assert_eq!(
+        store.load_theme().expect("load saved theme"),
+        tseck::theme::ThemeId::Nord
+    );
+
     let blocks = document::split_markdown(markdown_fixture(), false);
     let parsed = document::ParsedDocument {
         name: "tz.md".to_string(),

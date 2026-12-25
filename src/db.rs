@@ -7,6 +7,7 @@ use crate::document::ParsedDocument;
 use crate::model::{
     AnalysisReport, ConnectorSettings, DocumentInfo, DocumentRecord, LlmProvider, TeamMember,
 };
+use crate::theme::ThemeId;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS members (
@@ -220,6 +221,33 @@ impl Store {
             .map_err(db_error)?;
         }
         tx.commit().map_err(db_error)
+    }
+
+    pub fn load_theme(&self) -> Result<ThemeId, String> {
+        let conn = self.connect()?;
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'theme'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        Ok(value
+            .as_deref()
+            .and_then(ThemeId::from_key)
+            .unwrap_or_default())
+    }
+
+    pub fn save_theme(&self, theme: ThemeId) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('theme', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![theme.key()],
+        )
+        .map_err(db_error)?;
+        Ok(())
     }
 
     // -------------------------------------------------------------- documents

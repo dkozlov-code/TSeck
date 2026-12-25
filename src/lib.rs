@@ -5,6 +5,7 @@
 
 pub mod analysis;
 pub mod app;
+pub mod assets;
 pub mod cli;
 pub mod db;
 pub mod document;
