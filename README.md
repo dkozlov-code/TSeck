@@ -79,26 +79,27 @@ src/                     приложение: main, cli, app (GPUI)
 
 ## CI и релизы
 
-Workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Workflows: [`ci.yml`](.github/workflows/ci.yml) (проверки веток и PR) и [`release.yml`](.github/workflows/release.yml) (только `main`).
 
-**Каждый push в любую ветку и каждый pull request:**
+**Каждый push в ветку (кроме `main`) и каждый pull request — `CI`:**
 
-1. `version` — вычисляет версию сборки (для не-main веток это `X.Y.Z-dev.<run>.<sha>`).
+1. `version` — вычисляет dev-версию `X.Y.Z-dev.<run>.<sha>`.
 2. `test` — `fmt`, `clippy`, тесты в Docker.
 3. `build` — матрица артефактов:
    - `linux-x86_64`, `linux-aarch64` — в Docker (`make build`), как локально;
    - `macos-aarch64` — нативный раннер `macos-latest`;
    - `windows-x86_64` — нативный раннер `windows-latest`.
 
-**Push в `main` (включая мерж pull request) или ручной запуск `workflow-dispatch` из `main`:**
+**Push в `main` (включая мерж pull request) или ручной запуск `Release` из `main`:**
 
-- после успешных `test` и `build` job `release` создаёт аннотированный git-тег и публикует GitHub Release с ассетами:
+- `Release` заново прогоняет `test` и `build` уже с релизной версией, затем job `release` создаёт аннотированный git-тег и публикует GitHub Release с ассетами:
   - `tseck-vX.Y.Z-linux-x86_64`,
   - `tseck-vX.Y.Z-linux-aarch64`,
   - `tseck-vX.Y.Z-macos-aarch64`,
   - `tseck-vX.Y.Z-windows-x86_64.exe`.
+- В `CI` на `develop` job релиза больше нет; релизный workflow запускается только для `main`.
 - Релизы из `main` сериализуются через `concurrency`, чтобы не конфликтовать за тег. Повторный запуск workflow идемпотентен: если тег уже указывает на этот коммит, он переиспользуется, а ассеты перезаливаются.
-- Мерж PR не создаёт отдельного события: GitHub присылает `push` в `main`, по нему и запускается релиз.
+- Мерж PR не создаёт отдельного события: GitHub присылает `push` в `main`, по нему и запускается `Release`.
 
 ### Версионирование
 

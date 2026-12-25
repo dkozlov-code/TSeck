@@ -2,29 +2,20 @@ name: CI
 
 on:
   push:
-    branches:
-      - "**"
+    branches-ignore:
+      - main
   pull_request:
   workflow_dispatch:
-    inputs:
-      bump:
-        description: "Версия релиза при запуске из main (по умолчанию patch)"
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
-        default: patch
 
-# Least privilege by default; the release job requests contents: write.
+# Least privilege: CI never writes to the repository.
 permissions:
   contents: read
 
-# Releases from main are serialized (never cancelled in progress).
-# Feature branches and PRs cancel superseded runs.
+# Feature branches and PRs cancel superseded runs. Pushes to main are handled
+# by the separate Release workflow (release.yml).
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 env:
   RUST_TOOLCHAIN: "1.100.1"
@@ -36,30 +27,20 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
-      release: ${{ steps.version.outputs.release }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Compute version
+      - name: Compute dev version
         id: version
-        env:
-          BUMP: ${{ inputs.bump || 'patch' }}
         run: |
           set -euo pipefail
-          release=false
-          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
-            release=true
-            version="$(./docker/scripts/next-version.sh "$BUMP")"
-          else
-            base="$(./docker/scripts/next-version.sh "$BUMP")"
-            version="${base}-dev.${GITHUB_RUN_NUMBER}.${GITHUB_SHA::7}"
-          fi
+          base="$(./docker/scripts/next-version.sh patch)"
+          version="${base}-dev.${GITHUB_RUN_NUMBER}.${GITHUB_SHA::7}"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=v${version}" >> "$GITHUB_OUTPUT"
-          echo "release=${release}" >> "$GITHUB_OUTPUT"
-          echo "Version: ${version} (release=${release})"
+          echo "Version: ${version}"
 
   test:
     name: Test (Docker)
@@ -136,6 +117,14 @@ jobs:
             PLATFORM=${{ matrix.platform }} \
             VERSION=${{ needs.version.outputs.version }}
 
+      - name: Install Linux runtime libraries for smoke test
+        if: matrix.artifact == 'linux-x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libfontconfig1 libgl1 libvulkan1 libwayland-client0 \
+            libx11-6 libxcb1 libxkbcommon-x11-0 libxkbcommon0
+
       - name: Smoke-test Linux x86_64 binary
         if: matrix.artifact == 'linux-x86_64'
         run: |
@@ -187,53 +176,3 @@ jobs:
           path: ${{ env.ASSET_PATH }}
           if-no-files-found: error
           retention-days: 7
-
-  release:
-    name: Release
-    if: needs.version.outputs.release == 'true'
-    needs: [version, test, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: release
-          merge-multiple: true
-
-      - name: Create tag and GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.version.outputs.version }}
-          TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            tag_commit="$(git rev-list -n 1 "refs/tags/${TAG}")"
-            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
-              echo "error: tag ${TAG} already points to ${tag_commit}, expected ${GITHUB_SHA}" >&2
-              exit 1
-            fi
-            echo "Tag ${TAG} already exists on this commit; publishing assets"
-          else
-            git tag -a "${TAG}" -m "TSeck ${TAG}"
-            git push origin "refs/tags/${TAG}"
-          fi
-
-          ls -lh release
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release/* --clobber
-          else
-            gh release create "${TAG}" release/* \
-              --title "TSeck ${TAG}" \
-              --generate-notes \
-              --latest
-          fi
