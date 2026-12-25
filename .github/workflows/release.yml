@@ -33,6 +33,7 @@ jobs:
     name: Version
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -56,6 +57,7 @@ jobs:
     name: Test (Docker)
     needs: version
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -98,6 +100,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             binary: target/x86_64-pc-windows-msvc/release/tseck.exe
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -189,6 +192,7 @@ jobs:
     name: Release
     needs: [version, test, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

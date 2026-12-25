@@ -401,7 +401,7 @@ pub fn ask(document: &DocumentRecord, question: &str, settings: &ConnectorSettin
     if index.is_empty() {
         return RagAnswer {
             question,
-            answer: "В документе нет текстовых блоков для поиска.".to_string(),
+            answer: "В документе нет текста для поиска.".to_string(),
             citations: Vec::new(),
             used_llm: false,
             provider: "Мини-RAG".to_string(),
@@ -429,13 +429,13 @@ pub fn ask(document: &DocumentRecord, question: &str, settings: &ConnectorSettin
                     answer,
                     citations,
                     used_llm: true,
-                    provider: format!("Мини-RAG · {}", connector.name()),
+                    provider: connector.name().to_string(),
                     warning: None,
                 };
             }
             Err(error) => {
                 failure_warning = Some(format!(
-                    "LLM {} не ответил ({error}); показан локальный экстрактивный ответ.",
+                    "Не удалось получить ответ через {} ({error}); показан ответ по тексту документа.",
                     connector.name()
                 ));
             }
@@ -443,7 +443,7 @@ pub fn ask(document: &DocumentRecord, question: &str, settings: &ConnectorSettin
         Ok(None) => failure_warning = None,
         Err(error) => {
             failure_warning = Some(format!(
-                "LLM-коннектор не настроен ({error}); показан локальный экстрактивный ответ."
+                "Не удалось подключиться к модели ({error}); показан ответ по тексту документа."
             ));
         }
     }
@@ -537,10 +537,7 @@ fn extractive_answer(
             .iter()
             .map(|(_, sentence, _)| format!("«{}»", truncate_chars(sentence.trim(), 260)))
             .collect();
-        format!(
-            "По данным ТЗ: {}. Ответ собран локальным поиском по фрагментам (без LLM).",
-            quotes.join("; ")
-        )
+        format!("По данным ТЗ: {}.", quotes.join("; "))
     };
     let mut citations = Vec::new();
     for (_, _, citation) in chosen {
@@ -559,7 +556,7 @@ fn extractive_answer(
         answer,
         citations,
         used_llm: false,
-        provider: "Мини-RAG · BM25 (локально)".to_string(),
+        provider: "По тексту документа".to_string(),
         warning,
     }
 }

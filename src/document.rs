@@ -2,7 +2,7 @@ use std::path::Path;
 
 use docling::{DocumentConverter, SourceDocument};
 
-use crate::model::{Block, BlockKind, Citation, DocumentInfo, DocumentRecord};
+use crate::model::{Block, BlockKind, Citation, DocumentRecord};
 
 /// Marker inserted by Docling between pages. Each marker increments the page
 /// number while building semantic blocks.
@@ -69,17 +69,17 @@ pub fn parse_file(path: &Path) -> Result<ParsedDocument, String> {
 
     let source = SourceDocument::from_file(path).map_err(|error| {
         format!(
-            "Docling не смог прочитать «{name}»: {error}. \
+            "Не удалось прочитать «{name}»: {error}. \
              Поддерживаются PDF с текстовым слоем, DOCX, Markdown, HTML и текст; \
-             сканы без текстового слоя требуют OCR-модели."
+             сканы без текстового слоя пока не поддерживаются."
         )
     })?;
     let converter =
         DocumentConverter::new().page_break_placeholder(Some(PAGE_BREAK_MARKER.to_string()));
     let result = converter.convert(source).map_err(|error| {
         format!(
-            "Docling не смог разобрать «{name}»: {error}. \
-             Для сканов без текстового слоя OCR в этой сборке не подключён."
+            "Не удалось разобрать «{name}»: {error}. \
+             Сканы без текстового слоя пока не поддерживаются."
         )
     })?;
 
@@ -92,7 +92,7 @@ pub fn parse_file(path: &Path) -> Result<ParsedDocument, String> {
     }
     let blocks = split_markdown(&markdown, paged);
     if blocks.is_empty() {
-        return Err(format!("в документе «{name}» не найдено текстовых блоков"));
+        return Err(format!("в документе «{name}» не найден текст"));
     }
 
     Ok(ParsedDocument {
@@ -282,16 +282,6 @@ pub fn truncate_chars(value: &str, max_chars: usize) -> String {
     let mut result: String = value.chars().take(max_chars.saturating_sub(1)).collect();
     result.push('…');
     result
-}
-
-/// Convert document infos into compact UI labels.
-pub fn document_label(info: &DocumentInfo) -> String {
-    format!(
-        "{} · {} · {} блоков",
-        info.name,
-        info.format.to_uppercase(),
-        info.block_count
-    )
 }
 
 fn parse_heading(line: &str) -> Option<(usize, String)> {

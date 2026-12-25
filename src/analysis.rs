@@ -63,7 +63,7 @@ pub fn analyze(
     let connector = match build_connector(settings) {
         Ok(connector) => connector,
         Err(error) => {
-            warnings.push(format!("LLM-коннектор не использован: {error}"));
+            warnings.push(format!("Модель не использована: {error}"));
             None
         }
     };
@@ -142,7 +142,7 @@ pub fn analyze_with_connector(
                 Ok(raw) => raw,
                 Err(error) => {
                     warnings.push(format!(
-                        "LLM [{}/{}]: {error}; использована эвристика",
+                        "Модель [{}/{}]: {error}; использована базовая оценка",
                         connector.name(),
                         direction.title()
                     ));
@@ -153,7 +153,7 @@ pub fn analyze_with_connector(
                 Ok(answer) => answer,
                 Err(error) => {
                     warnings.push(format!(
-                        "LLM [{}/{}]: некорректный ответ ({error}); использована эвристика",
+                        "Модель [{}/{}]: некорректный ответ ({error}); использована базовая оценка",
                         connector.name(),
                         direction.title()
                     ));
@@ -162,7 +162,7 @@ pub fn analyze_with_connector(
             };
             if !answer.hours.is_finite() || answer.hours <= 0.0 {
                 warnings.push(format!(
-                    "LLM [{}/{}]: вернул 0 часов при наличии требований; использована эвристика",
+                    "Модель [{}/{}]: вернула 0 часов при наличии требований; использована базовая оценка",
                     connector.name(),
                     direction.title()
                 ));

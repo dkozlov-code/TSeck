@@ -74,7 +74,7 @@ impl Tab {
             Tab::Qa => "Вопросы по ТЗ",
             Tab::Team => "Команда",
             Tab::Report => "Отчёт",
-            Tab::Settings => "LLM-коннектор",
+            Tab::Settings => "Настройки",
         }
     }
 }
@@ -146,7 +146,7 @@ impl TseckApp {
             Ok(store) => store,
             Err(open_error) => {
                 error = Some(format!(
-                    "Не удалось открыть локальную БД: {open_error}. Используется временная база."
+                    "Не удалось открыть базу данных: {open_error}. Используется временная."
                 ));
                 let fallback = std::env::temp_dir().join("tseck-fallback.db");
                 Store::open(&fallback).unwrap_or_else(|fallback_error| {
@@ -181,10 +181,7 @@ impl TseckApp {
             edit_stack: String::new(),
             question_input: String::new(),
             qa_history: Vec::new(),
-            status: Some(format!(
-                "Локальный режим · данные: {}",
-                Store::default_path().display()
-            )),
+            status: None,
             error,
             busy: false,
         }
@@ -386,7 +383,7 @@ impl TseckApp {
         }
         self.busy = true;
         self.error = None;
-        self.status = Some(format!("Docling разбирает файлов: {}…", files.len()));
+        self.status = Some(format!("Обрабатываю файлы: {}…", files.len()));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -432,7 +429,7 @@ impl TseckApp {
                 self.active_document = Some(document);
                 self.error = None;
             }
-            Ok(None) => self.error = Some("Документ не найден в локальной БД".to_string()),
+            Ok(None) => self.error = Some("Документ не найден".to_string()),
             Err(error) => self.error = Some(error),
         }
         cx.notify();
@@ -662,21 +659,9 @@ impl TseckApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("TSeck"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(FAINT))
-                                    .child("аудитор технического задания"),
-                            ),
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("TSeck"),
                     ),
             )
             .child(
@@ -767,27 +752,7 @@ impl TseckApp {
                     .on_click(listener),
             );
         }
-        nav.child(div().flex_1()).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_2()
-                .child(
-                    div()
-                        .size(px(6.0))
-                        .rounded(px(3.0))
-                        .bg(rgb(theme::SUCCESS_FG)),
-                )
-                .child(
-                    div()
-                        .font_family(theme::FONT_MONO)
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .child("local · SQLite + Docling"),
-                ),
-        )
+        nav
     }
 
     fn render_footer(&self) -> impl IntoElement {
@@ -846,7 +811,7 @@ impl TseckApp {
         let Some(document) = &self.active_document else {
             return page.child(empty_state(
                 "Пока нет документа",
-                "Откройте вкладку «Документы», перетащите ТЗ (PDF/DOCX) в зону загрузки или выберите файл.",
+                "Откройте вкладку «Документы», перетащите файл ТЗ в зону загрузки или выберите его вручную.",
             ));
         };
         let Some(report) = &self.analysis else {
@@ -879,8 +844,7 @@ impl TseckApp {
                                         .text_sm()
                                         .text_color(rgb(MUTED))
                                         .child(format!(
-                                            "{} блоков · {} · {}",
-                                            document.blocks.len(),
+                                            "{} · {}",
                                             document.format.to_uppercase(),
                                             profile_hint
                                         )),
@@ -1014,7 +978,7 @@ impl TseckApp {
     fn render_documents(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = page_column(
             "Документы",
-            "Docling · PDF с текстовым слоем, DOCX, Markdown, HTML, текст",
+            "PDF с текстовым слоем, DOCX, Markdown, HTML и текст",
         );
         let drop_listener = cx.listener(|this, paths: &ExternalPaths, _, cx| {
             this.import_paths(paths.paths().to_vec(), cx);
@@ -1061,10 +1025,9 @@ impl TseckApp {
                             .flex_1()
                             .child(div().text_sm().child(info.name.clone()))
                             .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                "{} · {} блоков · {}",
+                                "{} · {}",
                                 info.format.to_uppercase(),
-                                info.block_count,
-                                document::truncate_chars(&info.source_path, 70)
+                                document_date_label(&info.created_at)
                             ))),
                     )
                     .child(
@@ -1118,10 +1081,10 @@ impl TseckApp {
                                 .child("Перетащите ТЗ сюда"),
                         )
                         .child(div().text_sm().text_color(rgb(MUTED)).child(
-                            "Файл остаётся на этом устройстве; разбор идёт локально через Docling",
+                            "Файл остаётся на этом устройстве. Поддерживаются PDF с текстовым слоем, DOCX, Markdown, HTML и текст.",
                         ))
                         .child(div().text_xs().text_color(rgb(MUTED)).child(
-                            "PDF без текстового слоя (сканы) требуют OCR и пока не поддерживаются",
+                            "Сканы (PDF без текстового слоя) пока не поддерживаются",
                         )),
                 )
                 .child(choose)
@@ -1158,10 +1121,12 @@ impl TseckApp {
                             cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
                         )),
                 )
-                .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                    "Markdown-выжимка ({} строк):",
-                    document.markdown.lines().count()
-                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Текст документа"),
+                )
                 .child(
                     div()
                         .p_3()
@@ -1183,7 +1148,7 @@ impl TseckApp {
     fn render_qa(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = page_column(
             "Вопросы по ТЗ",
-            "Мини-RAG: BM25-поиск по блокам документа + ответ с цитатами",
+            "Задавайте вопросы по тексту выбранного ТЗ — ответ будет с цитатами",
         );
         let Some(document) = &self.active_document else {
             return page.child(empty_state(
@@ -1260,12 +1225,10 @@ impl TseckApp {
                     .text_xs()
                     .text_color(rgb(FAINT))
                     .child(if entry.answer.used_llm {
-                        "LLM + цитаты"
+                        "Ответ модели по фрагментам ТЗ"
                     } else {
-                        "локальный поиск"
-                    })
-                    .child("·")
-                    .child(entry.answer.provider.clone()),
+                        "Ответ по тексту ТЗ"
+                    }),
             );
             if let Some(warning) = &entry.answer.warning {
                 card = card.child(
@@ -1313,12 +1276,9 @@ impl TseckApp {
                         ))
                         .child(div().flex_none().child(ask_button)),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(FAINT))
-                        .child("Enter — задать вопрос. Поиск идёт только по блокам выбранного ТЗ, каждый ответ содержит цитаты."),
-                ),
+                .child(div().text_xs().text_color(rgb(FAINT)).child(
+                    "Enter — задать вопрос. Ответ строится только по выбранному документу.",
+                )),
         )
         .child(
             div()
@@ -1337,10 +1297,7 @@ impl TseckApp {
     }
 
     fn render_team(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = page_column(
-            "Команда",
-            "Профиль хранится в SQLite: должность + описание стека и опыта",
-        );
+        let page = page_column("Команда", "Состав команды, стек и опыт участников");
         let mut list = div().flex().flex_col().gap_3().w_full().min_w(px(0.0));
         if self.members.is_empty() {
             list = list.child(empty_state(
@@ -1515,10 +1472,7 @@ impl TseckApp {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = page_column(
-            "LLM-коннектор",
-            "OpenAI API URL · opencode CLI · ChatGPT (Codex CLI) · или локальная эвристика",
-        );
+        let page = page_column("Настройки", "Способ расчёта оценки и подключение модели");
         let mut providers = div().flex().flex_wrap().gap_3();
         for provider in [
             LlmProvider::Heuristic,
@@ -1545,7 +1499,7 @@ impl TseckApp {
                     div()
                         .text_sm()
                         .text_color(rgb(MUTED))
-                        .child("Детерминированная оценка по ключевым словам, объёму и сложности. Работает офлайн, без ключей и сети. Подходит как базовая оценка и fallback, если LLM недоступен."),
+                        .child("Оценка по ключевым словам, объёму и сложности. Работает без интернета и ключей — подходит как базовая или запасная, если модель недоступна."),
                 );
             }
             LlmProvider::OpenAi => {
@@ -1557,7 +1511,7 @@ impl TseckApp {
                         &self.settings.openai_base_url,
                         "https://api.openai.com/v1",
                         self.focused_field == Some(FieldId::OpenAiUrl),
-                        Some("Подходит OpenAI, корпоративный шлюз, vLLM/Ollama/llama.cpp с OpenAI API. Путь /chat/completions добавится автоматически."),
+                        Some("Подходит OpenAI, корпоративный шлюз или локальные OpenAI-совместимые серверы. Путь /chat/completions добавится автоматически."),
                     ))
                     .child(
                         div()
@@ -1579,7 +1533,7 @@ impl TseckApp {
                                 &self.settings.openai_api_key,
                                 "sk-…",
                                 self.focused_field == Some(FieldId::OpenAiKey),
-                                Some("Если поле пустое, используется переменная окружения OPENAI_API_KEY. Ключ хранится локально в SQLite."),
+                                Some("Если поле пустое, используется переменная окружения OPENAI_API_KEY. Ключ хранится на этом устройстве."),
                             )),
                     );
             }
@@ -1589,7 +1543,7 @@ impl TseckApp {
                         div()
                             .text_sm()
                             .text_color(rgb(MUTED))
-                            .child("TSeck вызывает локальный CLI `opencode run` и использует ваши уже настроенные провайдеры и модели opencode. Установите opencode и авторизуйтесь в нём; при необходимости переопределите путь к бинарнику переменной TSCEK_OPENCODE_BIN."),
+                            .child("Использует установленный `opencode` и ваши настроенные в нём провайдеры и модели. Авторизуйтесь в opencode; при необходимости путь к программе можно задать переменной TSCEK_OPENCODE_BIN."),
                     )
                     .child(ui_field(
                         cx,
@@ -1607,7 +1561,7 @@ impl TseckApp {
                         div()
                             .text_sm()
                             .text_color(rgb(MUTED))
-                            .child("TSeck вызывает локальный CLI `codex exec` — он использует вход в ChatGPT по подписке (Plus/Pro/Team). Установите codex и выполните вход в аккаунт; путь к бинарнику можно задать через TSCEK_CODEX_BIN."),
+                            .child("Использует вход в ChatGPT по подписке (Plus/Pro/Team) через установленный `codex`. Выполните вход в аккаунт; при необходимости путь к программе можно задать переменной TSCEK_CODEX_BIN."),
                     )
                     .child(ui_field(
                         cx,
@@ -1648,10 +1602,7 @@ impl TseckApp {
     }
 
     fn render_report(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = page_column(
-            "Отчёт",
-            "Полная оценка с цитатами и экспортом в PDF через Typst",
-        );
+        let page = page_column("Отчёт", "Полная оценка с цитатами и экспортом в PDF");
         let Some(report) = &self.analysis else {
             return page.child(empty_state(
                 "Отчёт ещё не рассчитан",
@@ -1846,11 +1797,7 @@ fn self_after_import(
 ) {
     app.reload_documents();
     if let Some(document) = saved {
-        app.status = Some(format!(
-            "Документ «{}» разобран: {} блоков",
-            document.name,
-            document.blocks.len()
-        ));
+        app.status = Some(format!("Документ «{}» загружен", document.name));
         app.active_document = Some(document.clone());
         app.qa_history.clear();
         app.question_input.clear();
@@ -1885,7 +1832,7 @@ fn self_after_analysis(
             app.tab = Tab::Dashboard;
         }
         Err(error) => {
-            app.error = Some(format!("Отчёт рассчитан, но не сохранён в SQLite: {error}"));
+            app.error = Some(format!("Отчёт рассчитан, но не сохранён: {error}"));
         }
     }
     app.analysis = Some(report);
@@ -2267,7 +2214,7 @@ fn qa_hints() -> impl IntoElement {
                 .whitespace_normal()
                 .text_xs()
                 .text_color(rgb(FAINT))
-                .child("Мини-RAG находит релевантные фрагменты (BM25 по стеммированным словам), затем отвечает через выбранный LLM-коннектор или локально цитирует найденные пункты. Отдельный индекс не нужен — поиск строится по блокам документа."),
+                .child("Задайте вопрос своими словами. Приложение найдёт подходящие пункты в ТЗ и покажет ответ с цитатами — или честно скажет, если в документе об этом ничего нет."),
         )
         .child(list)
 }
