@@ -61,7 +61,7 @@ pub fn analyze(
 ) -> AnalysisReport {
     let mut warnings = Vec::new();
     let connector = match build_connector(settings) {
-        Ok(connector) => connector,
+        Ok(connector) => Some(connector),
         Err(error) => {
             warnings.push(format!("Модель не использована: {error}"));
             None
@@ -381,9 +381,8 @@ pub fn analyze_with_connector(
 
     let provider_name = match (used_llm, connector) {
         (true, Some(connector)) => connector.name().to_string(),
-        (false, Some(connector)) => format!("Эвристика (LLM {} не ответил)", connector.name()),
-        (false, None) => "Эвристика (без LLM)".to_string(),
-        (true, None) => "Эвристика (без LLM)".to_string(),
+        (false, Some(connector)) => format!("Резервная оценка ({} не ответил)", connector.name()),
+        (false, None) | (true, None) => "Модель не настроена".to_string(),
     };
 
     AnalysisReport {
@@ -940,9 +939,7 @@ fn round1(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        Block, BlockKind, Citation, ConnectorSettings, DocumentRecord, LlmProvider, TeamMember,
-    };
+    use crate::model::{Block, BlockKind, Citation, ConnectorSettings, DocumentRecord, TeamMember};
     use std::sync::Mutex;
 
     fn document() -> DocumentRecord {
@@ -971,10 +968,11 @@ mod tests {
     }
 
     fn settings() -> ConnectorSettings {
-        ConnectorSettings {
-            provider: LlmProvider::Heuristic,
-            ..ConnectorSettings::default()
-        }
+        ConnectorSettings::default()
+    }
+
+    fn baseline(document: &DocumentRecord, members: &[TeamMember]) -> AnalysisReport {
+        analyze_with_connector(document, members, &settings(), None)
     }
 
     fn members() -> Vec<TeamMember> {
@@ -993,8 +991,8 @@ mod tests {
     }
 
     #[test]
-    fn heuristic_analysis_produces_bounded_estimate_with_citations() {
-        let report = analyze(&document(), &members(), &settings());
+    fn baseline_analysis_produces_bounded_estimate_with_citations() {
+        let report = baseline(&document(), &members());
         assert!(!report.used_llm);
         assert!(report.total_hours > 0.0);
         assert!(!report.requirements.is_empty());
@@ -1015,7 +1013,7 @@ mod tests {
 
     #[test]
     fn empty_team_profile_is_reported_as_mismatch() {
-        let report = analyze(&document(), &[], &settings());
+        let report = baseline(&document(), &[]);
         assert!(!report.mismatches.is_empty());
         assert!(
             report
@@ -1023,7 +1021,7 @@ mod tests {
                 .iter()
                 .any(|item| item.title.contains("не заполнен"))
         );
-        assert!(report.probability < analyze(&document(), &members(), &settings()).probability);
+        assert!(report.probability < baseline(&document(), &members()).probability);
     }
 
     #[test]
@@ -1033,7 +1031,7 @@ mod tests {
             role: "Менеджер проектов".to_string(),
             stack: "Jira, переговоры".to_string(),
         }];
-        let report = analyze(&document(), &team, &settings());
+        let report = baseline(&document(), &team);
         assert!(
             report
                 .mismatches
@@ -1165,7 +1163,7 @@ mod tests {
 
     #[test]
     fn report_serialization_roundtrip() {
-        let report = analyze(&document(), &members(), &settings());
+        let report = baseline(&document(), &members());
         let json = serde_json::to_string(&report).unwrap();
         let restored: AnalysisReport = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.total_hours, report.total_hours);

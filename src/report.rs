@@ -327,10 +327,11 @@ mod tests {
             role: "Backend-разработчик".to_string(),
             stack: "Python, API, PostgreSQL".to_string(),
         }];
-        crate::analysis::analyze(
+        crate::analysis::analyze_with_connector(
             &document,
             &members,
             &crate::model::ConnectorSettings::default(),
+            None,
         )
     }
 

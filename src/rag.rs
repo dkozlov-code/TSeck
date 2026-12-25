@@ -422,7 +422,7 @@ pub fn ask(document: &DocumentRecord, question: &str, settings: &ConnectorSettin
 
     let failure_warning;
     match build_connector(settings) {
-        Ok(Some(connector)) => match ask_llm(connector.as_ref(), document, &question, &hits) {
+        Ok(connector) => match ask_llm(connector.as_ref(), document, &question, &hits) {
             Ok((answer, citations)) => {
                 return RagAnswer {
                     question,
@@ -440,7 +440,6 @@ pub fn ask(document: &DocumentRecord, question: &str, settings: &ConnectorSettin
                 ));
             }
         },
-        Ok(None) => failure_warning = None,
         Err(error) => {
             failure_warning = Some(format!(
                 "Не удалось подключиться к модели ({error}); показан ответ по тексту документа."
@@ -663,7 +662,6 @@ struct RagLlmAnswer {
 mod tests {
     use super::*;
     use crate::document::split_markdown;
-    use crate::model::LlmProvider;
     use serde_json::json;
 
     fn document() -> DocumentRecord {
@@ -713,13 +711,17 @@ mod tests {
     }
 
     #[test]
-    fn fallback_answer_contains_quote_and_citation() {
+    fn extractive_fallback_contains_quote_and_citation() {
         let doc = document();
-        let settings = ConnectorSettings {
-            provider: LlmProvider::Heuristic,
-            ..Default::default()
-        };
-        let answer = ask(&doc, "Какой срок реализации первого этапа?", &settings);
+        let index = RagIndex::build(&doc);
+        let hits = index.retrieve("Какой срок реализации первого этапа?", TOP_K);
+        assert!(!hits.is_empty());
+        let answer = extractive_answer(
+            &doc,
+            "Какой срок реализации первого этапа?".to_string(),
+            &hits,
+            None,
+        );
         assert!(!answer.used_llm);
         assert!(answer.answer.contains("30 дней"));
         assert!(!answer.citations.is_empty());
@@ -734,8 +736,12 @@ mod tests {
         let settings = ConnectorSettings::default();
         let empty = ask(&doc, "   ", &settings);
         assert!(empty.answer.contains("Введите вопрос"));
-        let unrelated = ask(&doc, "рецепт борща и космические корабли", &settings);
-        assert!(unrelated.citations.is_empty() || !unrelated.used_llm);
+        let index = RagIndex::build(&doc);
+        assert!(
+            index
+                .retrieve("рецепт борща и космические корабли", TOP_K)
+                .is_empty()
+        );
     }
 
     struct MockLlm;

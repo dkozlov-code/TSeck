@@ -269,8 +269,6 @@ impl TeamMember {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmProvider {
-    /// Deterministic local estimator, no network.
-    Heuristic,
     /// OpenAI-compatible `/chat/completions` API with configurable base URL.
     OpenAi,
     /// Local `opencode run` CLI using the user's authenticated opencode setup.
@@ -282,7 +280,6 @@ pub enum LlmProvider {
 impl LlmProvider {
     pub fn key(self) -> &'static str {
         match self {
-            LlmProvider::Heuristic => "heuristic",
             LlmProvider::OpenAi => "openai",
             LlmProvider::OpenCode => "opencode",
             LlmProvider::ChatGpt => "chatgpt",
@@ -291,8 +288,7 @@ impl LlmProvider {
 
     pub fn title(self) -> &'static str {
         match self {
-            LlmProvider::Heuristic => "Эвристика (без LLM)",
-            LlmProvider::OpenAi => "OpenAI API URL",
+            LlmProvider::OpenAi => "OpenAI-совместимый API",
             LlmProvider::OpenCode => "OpenCode CLI",
             LlmProvider::ChatGpt => "ChatGPT (Codex CLI)",
         }
@@ -300,7 +296,6 @@ impl LlmProvider {
 
     pub fn from_key(key: &str) -> Option<Self> {
         match key {
-            "heuristic" => Some(LlmProvider::Heuristic),
             "openai" => Some(LlmProvider::OpenAi),
             "opencode" => Some(LlmProvider::OpenCode),
             "chatgpt" => Some(LlmProvider::ChatGpt),
@@ -323,7 +318,7 @@ pub struct ConnectorSettings {
 impl Default for ConnectorSettings {
     fn default() -> Self {
         Self {
-            provider: LlmProvider::Heuristic,
+            provider: LlmProvider::OpenAi,
             openai_base_url: std::env::var("OPENAI_BASE_URL")
                 .unwrap_or_else(|_| "https://api.openai.com/v1".to_string()),
             openai_model: std::env::var("OPENAI_MODEL")

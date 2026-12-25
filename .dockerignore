@@ -16,5 +16,5 @@ release
 .vscode
 .DS_Store
 
-# Docker files themselves are not needed inside the build context.
-docker
+# Docker files are part of the build context: prebuilt.Dockerfile and
+# deb stages copy docker/deb packaging templates.

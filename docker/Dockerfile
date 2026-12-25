@@ -4,7 +4,8 @@
 #   dev      interactive shell with toolchain + downloaded crates
 #   test     rustfmt + clippy + unit tests (run during the build)
 #   build    release binary built with BuildKit caches
-#   export   scratch stage that exports just the binary for `make build`
+#   deb      binary + desktop entry + icon packaged as tseck.deb
+#   export   scratch stage exporting tseck and tseck.deb for `make build`
 #   runtime  minimal Linux image used by `make run`
 
 ARG RUST_VERSION=1.100.1
@@ -25,6 +26,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
+        dpkg \
         pkg-config \
         libfontconfig-dev \
         libssl-dev \
@@ -120,11 +122,34 @@ RUN --mount=type=cache,id=tseck-cargo-registry,target=/usr/local/cargo/registry 
     && cp target/release/tseck /out/tseck
 
 # ---------------------------------------------------------------------------
+# Ubuntu/Debian package: binary + desktop entry + icon -> tseck.deb.
+# ---------------------------------------------------------------------------
+FROM base AS deb
+
+ARG VERSION
+
+COPY --from=build /out/tseck /pkg/usr/bin/tseck
+COPY assets/macos/icon-1024.png /pkg/usr/share/icons/hicolor/1024x1024/apps/tseck.png
+COPY docker/deb/tseck.desktop /pkg/usr/share/applications/tseck.desktop
+COPY docker/deb/control.in /tmp/control.in
+
+RUN set -eux; \
+    chmod 755 /pkg/usr/bin/tseck; \
+    mkdir -p /pkg/DEBIAN /out; \
+    arch="$(dpkg --print-architecture)"; \
+    sed -e "s/@VERSION@/${VERSION}/g" -e "s/@ARCH@/${arch}/g" \
+        /tmp/control.in > /pkg/DEBIAN/control; \
+    chmod 644 /pkg/DEBIAN/control /pkg/usr/share/applications/tseck.desktop \
+        /pkg/usr/share/icons/hicolor/1024x1024/apps/tseck.png; \
+    dpkg-deb --root-owner-group --build /pkg /out/tseck.deb
+
+# ---------------------------------------------------------------------------
 # Local exporter: `docker buildx build --target export --output type=local`.
 # ---------------------------------------------------------------------------
 FROM scratch AS export
 
 COPY --from=build /out/tseck /tseck
+COPY --from=deb /out/tseck.deb /tseck.deb
 
 # ---------------------------------------------------------------------------
 # Runtime image for `make run`: display/Vulkan libraries + fonts for the UI.

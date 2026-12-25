@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=TSeck
+Comment=Аудит технических заданий
+Exec=tseck
+Icon=tseck
+Terminal=false
+Categories=Office;Utility;

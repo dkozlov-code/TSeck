@@ -223,6 +223,31 @@ impl Store {
         tx.commit().map_err(db_error)
     }
 
+    /// Whether the user has completed the LLM onboarding at least once.
+    pub fn load_llm_ready(&self) -> Result<bool, String> {
+        let conn = self.connect()?;
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'llm_ready'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        Ok(value.as_deref() == Some("1"))
+    }
+
+    pub fn mark_llm_ready(&self) -> Result<(), String> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('llm_ready', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(db_error)?;
+        Ok(())
+    }
+
     pub fn load_theme(&self) -> Result<ThemeId, String> {
         let conn = self.connect()?;
         let value: Option<String> = conn

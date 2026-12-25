@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -15,13 +16,10 @@ pub trait LlmConnector: Send + Sync {
     fn complete(&self, system: &str, user: &str) -> Result<String, String>;
 }
 
-/// Build the configured connector. `Heuristic` needs no network and returns
-/// `None`; misconfiguration is reported before an analysis starts.
-pub fn build_connector(
-    settings: &ConnectorSettings,
-) -> Result<Option<Box<dyn LlmConnector>>, String> {
+/// Build the configured LLM connector. Misconfiguration is reported before
+/// an analysis or onboarding step starts.
+pub fn build_connector(settings: &ConnectorSettings) -> Result<Box<dyn LlmConnector>, String> {
     match settings.provider {
-        LlmProvider::Heuristic => Ok(None),
         LlmProvider::OpenAi => {
             let base_url = settings.openai_base_url.trim();
             let model = settings.openai_model.trim();
@@ -39,7 +37,12 @@ pub fn build_connector(
             } else {
                 settings.openai_api_key.trim().to_string()
             };
-            Ok(Some(Box::new(OpenAiConnector {
+            if base_url.contains("api.openai.com") && api_key.is_empty() {
+                return Err(
+                    "для api.openai.com нужен API-ключ (или укажите URL локального/корпоративного OpenAI-совместимого сервера)".into(),
+                );
+            }
+            Ok(Box::new(OpenAiConnector {
                 base_url: base_url.trim_end_matches('/').to_string(),
                 model: model.to_string(),
                 api_key,
@@ -47,17 +50,70 @@ pub fn build_connector(
                     .timeout(Duration::from_secs(180))
                     .build()
                     .map_err(|error| format!("HTTP-клиент: {error}"))?,
-            })))
+            }))
         }
-        LlmProvider::OpenCode => Ok(Some(Box::new(OpenCodeConnector {
-            program: std::env::var("TSCEK_OPENCODE_BIN").unwrap_or_else(|_| "opencode".to_string()),
-            model: settings.opencode_model.trim().to_string(),
-        }))),
-        LlmProvider::ChatGpt => Ok(Some(Box::new(ChatGptConnector {
-            program: std::env::var("TSCEK_CODEX_BIN").unwrap_or_else(|_| "codex".to_string()),
-            model: settings.chatgpt_model.trim().to_string(),
-        }))),
+        LlmProvider::OpenCode => {
+            let program =
+                std::env::var("TSCEK_OPENCODE_BIN").unwrap_or_else(|_| "opencode".to_string());
+            let program = find_program(&program, "opencode", "TSCEK_OPENCODE_BIN")?;
+            Ok(Box::new(OpenCodeConnector {
+                program,
+                model: settings.opencode_model.trim().to_string(),
+            }))
+        }
+        LlmProvider::ChatGpt => {
+            let program = std::env::var("TSCEK_CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
+            let program = find_program(&program, "codex", "TSCEK_CODEX_BIN")?;
+            Ok(Box::new(ChatGptConnector {
+                program,
+                model: settings.chatgpt_model.trim().to_string(),
+            }))
+        }
     }
+}
+
+fn find_program(program: &str, name: &str, env_hint: &str) -> Result<String, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if program.contains('/') || program.contains('\\') {
+        candidates.push(PathBuf::from(program));
+    } else {
+        if let Some(paths) = std::env::var_os("PATH") {
+            candidates.extend(std::env::split_paths(&paths).map(|dir| dir.join(program)));
+        }
+        // GUI apps on macOS get a minimal PATH from launchd; also check the
+        // usual user/tool install locations so CLI connectors work when the
+        // app is launched from Finder.
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let home = PathBuf::from(home);
+            for sub in [
+                ".local/bin",
+                ".opencode/bin",
+                ".bun/bin",
+                ".cargo/bin",
+                "bin",
+            ] {
+                candidates.push(home.join(sub).join(program));
+            }
+        }
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            candidates.push(Path::new(dir).join(program));
+        }
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate.to_string_lossy().into_owned());
+        }
+        #[cfg(windows)]
+        for ext in ["exe", "cmd", "bat"] {
+            let with_ext = candidate.with_extension(ext);
+            if with_ext.is_file() {
+                return Ok(with_ext.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Err(format!(
+        "программа `{name}` не найдена; установите и авторизуйте её или задайте путь в переменной {env_hint}"
+    ))
 }
 
 /// OpenAI-compatible `/chat/completions` connector. The base URL is

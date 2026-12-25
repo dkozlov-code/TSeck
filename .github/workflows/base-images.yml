@@ -1,0 +1,76 @@
+name: Base Images
+
+# Prebuilt dependency images make Docker-based CI jobs fast: the heavy Rust
+# dependency graph is compiled only when Cargo.lock/Cargo.toml or the builder
+# image definition changes. Daily source changes reuse the published image.
+on:
+  push:
+    branches:
+      - develop
+      - main
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - rust-toolchain.toml
+      - docker/builder.Dockerfile
+      - .github/workflows/base-images.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: base-images-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  builder:
+    name: Builder ${{ matrix.arch }}-${{ matrix.profile }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+            profile: test
+          - arch: amd64
+            os: ubuntu-latest
+            profile: release
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            profile: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push dependency image
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/tseck-builder
+        run: |
+          set -euo pipefail
+          image="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          tag="rust-${RUST_VERSION}-${{ matrix.arch }}-${{ matrix.profile }}"
+          docker buildx build \
+            --platform "linux/${{ matrix.arch }}" \
+            --file docker/builder.Dockerfile \
+            --build-arg "RUST_VERSION=${RUST_VERSION}" \
+            --build-arg "PROFILE=${{ matrix.profile }}" \
+            --tag "${image}:${tag}" \
+            --push \
+            .

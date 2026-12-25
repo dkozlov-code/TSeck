@@ -165,6 +165,7 @@ struct TseckApp {
     question_input: String,
     qa_history: Vec<QaEntry>,
     theme: theme::Theme,
+    llm_ready: bool,
     sidebar_collapsed: bool,
     undo_stack: Vec<(FieldId, String)>,
     redo_stack: Vec<(FieldId, String)>,
@@ -194,6 +195,7 @@ impl TseckApp {
         let documents = store.list_documents().unwrap_or_default();
         let settings = store.load_settings().unwrap_or_default();
         let theme = store.load_theme().unwrap_or_default().theme();
+        let llm_ready = store.load_llm_ready().unwrap_or(false);
         let active_document = documents
             .first()
             .and_then(|info| store.get_document(info.id).ok().flatten());
@@ -219,6 +221,7 @@ impl TseckApp {
             question_input: String::new(),
             qa_history: Vec::new(),
             theme,
+            llm_ready,
             sidebar_collapsed: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -258,6 +261,10 @@ impl TseckApp {
         let command = modifiers.platform || modifiers.control;
 
         if command || modifiers.alt {
+            return;
+        }
+        if key == "enter" && !self.llm_ready {
+            self.complete_onboarding(cx);
             return;
         }
         if key == "enter" && field == FieldId::Question {
@@ -326,6 +333,251 @@ impl TseckApp {
             Err(error) => self.error = Some(error),
         }
         cx.notify();
+    }
+
+    fn complete_onboarding(&mut self, cx: &mut Context<Self>) {
+        match llm::build_connector(&self.settings) {
+            Ok(connector) => {
+                match self
+                    .store
+                    .save_settings(&self.settings)
+                    .and_then(|()| self.store.mark_llm_ready())
+                {
+                    Ok(()) => {
+                        self.llm_ready = true;
+                        self.error = None;
+                        self.focused_field = None;
+                        self.tab = Tab::Dashboard;
+                        self.status = Some(format!("Модель подключена: {}", connector.name()));
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Err(error) => {
+                self.error = Some(format!("Проверьте настройки подключения: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_onboarding(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::active();
+        let mut providers = div().flex().flex_wrap().gap_3().w_full().min_w(px(0.0));
+        for provider in [
+            LlmProvider::OpenAi,
+            LlmProvider::OpenCode,
+            LlmProvider::ChatGpt,
+        ] {
+            let selected = self.settings.provider == provider;
+            let description = match provider {
+                LlmProvider::OpenAi => "OpenAI, шлюз или локальный сервер",
+                LlmProvider::OpenCode => "Провайдеры и модели из opencode",
+                LlmProvider::ChatGpt => "Подписка ChatGPT через Codex CLI",
+            };
+            let hover_bg = t.bg_layer_02;
+            let card_border = if selected {
+                t.text_accent
+            } else {
+                t.border_base
+            };
+            let card_bg = if selected {
+                t.bg_layer_02
+            } else {
+                t.bg_layer_01
+            };
+            providers = providers.child(
+                div()
+                    .id(provider.key())
+                    .flex_1()
+                    .min_w(px(190.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(RADIUS_PANEL))
+                    .border_1()
+                    .border_color(rgb(card_border))
+                    .bg(rgb(card_bg))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(hover_bg)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text_base))
+                            .child(provider.title()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgb(t.text_muted))
+                            .child(description),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.settings.provider = provider;
+                        this.error = None;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut card = div()
+            .w_full()
+            .min_w(px(0.0))
+            .max_w(px(780.0))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .rounded(px(RADIUS_PANEL))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.text_faint))
+                            .child("ПОДКЛЮЧЕНИЕ МОДЕЛИ"),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Выберите способ подключения"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_sm()
+                            .text_color(rgb(t.text_muted))
+                            .child("Модель нужна для анализа ТЗ и ответов на вопросы. Способ подключения можно изменить позже в «Настройках»."),
+                    ),
+            )
+            .child(providers)
+            .child(provider_form(cx, &self.settings, self.focused_field));
+
+        if let Some(error) = &self.error {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .p_3()
+                    .rounded(px(RADIUS_ROW))
+                    .bg(rgb(t.danger_bg()))
+                    .border_1()
+                    .border_color(rgb(t.danger_border()))
+                    .text_xs()
+                    .text_color(rgb(t.danger_fg))
+                    .child(error.clone()),
+            );
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(t.text_faint))
+                        .child("Документы, профиль и настройки остаются на этом устройстве."),
+                )
+                .child(div().flex_none().child(ui_button(
+                    "onboarding-continue",
+                    "Начать работу",
+                    true,
+                    self.busy,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.complete_onboarding(cx)),
+                ))),
+        );
+
+        div()
+            .id("onboarding-scroll")
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .overflow_y_scroll()
+            .bg(rgb(t.bg_base))
+            .text_color(rgb(t.text_base))
+            .font_family(theme::FONT_UI)
+            .text_sm()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_4()
+                    .p_5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .size(px(40.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RADIUS_PANEL))
+                                    .bg(rgb(t.accent))
+                                    .text_color(rgb(t.on_accent))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_lg()
+                                    .child("T"),
+                            )
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("TSeck"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_center()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Добро пожаловать в TSeck"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .max_w(px(680.0))
+                            .whitespace_normal()
+                            .text_center()
+                            .text_sm()
+                            .text_color(rgb(t.text_muted))
+                            .child("TSeck разбирает ТЗ, оценивает сроки, риски и несоответствия команде, отвечает на вопросы по документу и собирает PDF-отчёт."),
+                    )
+                    .child(card),
+            )
     }
 
     fn copy_field(&mut self, cut: bool, cx: &mut Context<Self>) {
@@ -433,7 +685,11 @@ impl TseckApp {
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         match llm::build_connector(&self.settings) {
-            Ok(_) => match self.store.save_settings(&self.settings) {
+            Ok(_) => match self
+                .store
+                .save_settings(&self.settings)
+                .and_then(|()| self.store.mark_llm_ready())
+            {
                 Ok(()) => {
                     self.focused_field = None;
                     self.error = None;
@@ -1848,10 +2104,9 @@ impl TseckApp {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = page_column("Настройки", "Способ расчёта оценки и подключение модели");
+        let page = page_column("Настройки", "Подключение модели и параметры оценки");
         let mut providers = div().flex().flex_wrap().gap_3();
         for provider in [
-            LlmProvider::Heuristic,
             LlmProvider::OpenAi,
             LlmProvider::OpenCode,
             LlmProvider::ChatGpt,
@@ -1868,89 +2123,7 @@ impl TseckApp {
                 }),
             ));
         }
-        let mut body = div().flex().flex_col().gap_4();
-        match self.settings.provider {
-            LlmProvider::Heuristic => {
-                body = body.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(theme::active().text_muted))
-                        .child("Оценка по ключевым словам, объёму и сложности. Работает без интернета и ключей — подходит как базовая или запасная, если модель недоступна."),
-                );
-            }
-            LlmProvider::OpenAi => {
-                body = body
-                    .child(ui_field(
-                        cx,
-                        FieldId::OpenAiUrl,
-                        "Base URL (OpenAI-совместимый)",
-                        &self.settings.openai_base_url,
-                        "https://api.openai.com/v1",
-                        self.focused_field == Some(FieldId::OpenAiUrl),
-                        Some("Подходит OpenAI, корпоративный шлюз или локальные OpenAI-совместимые серверы. Путь /chat/completions добавится автоматически."),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_4()
-                            .child(ui_field(
-                                cx,
-                                FieldId::OpenAiModel,
-                                "Модель",
-                                &self.settings.openai_model,
-                                "gpt-4.1-mini",
-                                self.focused_field == Some(FieldId::OpenAiModel),
-                                None,
-                            ))
-                            .child(ui_field(
-                                cx,
-                                FieldId::OpenAiKey,
-                                "API-ключ (необязательно для локальных endpoint'ов)",
-                                &self.settings.openai_api_key,
-                                "sk-…",
-                                self.focused_field == Some(FieldId::OpenAiKey),
-                                Some("Если поле пустое, используется переменная окружения OPENAI_API_KEY. Ключ хранится на этом устройстве."),
-                            )),
-                    );
-            }
-            LlmProvider::OpenCode => {
-                body = body
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(theme::active().text_muted))
-                            .child("Использует установленный `opencode` и ваши настроенные в нём провайдеры и модели. Авторизуйтесь в opencode; при необходимости путь к программе можно задать переменной TSCEK_OPENCODE_BIN."),
-                    )
-                    .child(ui_field(
-                        cx,
-                        FieldId::OpenCodeModel,
-                        "Модель (необязательно)",
-                        &self.settings.opencode_model,
-                        "например, provider/model",
-                        self.focused_field == Some(FieldId::OpenCodeModel),
-                        Some("Если пусто — opencode использует модель по умолчанию из своей конфигурации."),
-                    ));
-            }
-            LlmProvider::ChatGpt => {
-                body = body
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(theme::active().text_muted))
-                            .child("Использует вход в ChatGPT по подписке (Plus/Pro/Team) через установленный `codex`. Выполните вход в аккаунт; при необходимости путь к программе можно задать переменной TSCEK_CODEX_BIN."),
-                    )
-                    .child(ui_field(
-                        cx,
-                        FieldId::ChatGptModel,
-                        "Модель (необязательно)",
-                        &self.settings.chatgpt_model,
-                        "например, gpt-5",
-                        self.focused_field == Some(FieldId::ChatGptModel),
-                        Some("Если пусто — codex использует модель по умолчанию из вашего аккаунта."),
-                    ));
-            }
-        }
+        let mut body = provider_form(cx, &self.settings, self.focused_field);
         body = body.child(div().flex().items_center().gap_3().child(ui_button(
             "settings-save",
             "Сохранить настройки",
@@ -1961,23 +2134,24 @@ impl TseckApp {
         page.child(self.render_theme_section(cx))
             .child(providers)
             .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .p_5()
-                .bg(rgb(theme::active().bg_layer_01))
-                .border_1()
-                .border_color(rgb(theme::active().border_base))
-                .rounded(px(RADIUS_PANEL))
-                .child(body),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::active().text_muted))
-                .child("Секреты не отправляются в отчёт и не покидают устройство, кроме прямого запроса к выбранному вами API. Для opencode/ChatGPT запросы идут через локальные CLI."),
-        )
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p_5()
+                    .bg(rgb(theme::active().bg_layer_01))
+                    .border_1()
+                    .border_color(rgb(theme::active().border_base))
+                    .rounded(px(RADIUS_PANEL))
+                    .child(body),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .whitespace_normal()
+                    .text_color(rgb(theme::active().text_muted))
+                    .child("Секреты не отправляются в отчёт и не покидают устройство, кроме прямого запроса к выбранному вами API. Для opencode/ChatGPT запросы идут через локальные CLI."),
+            )
     }
 
     fn render_report(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2148,6 +2322,9 @@ impl TseckApp {
 impl Render for TseckApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::set_active(self.theme);
+        if !self.llm_ready {
+            return self.render_onboarding(cx).into_any_element();
+        }
         div()
             .size_full()
             .flex()
@@ -2215,6 +2392,7 @@ impl Render for TseckApp {
                     ),
             )
             .child(self.render_footer())
+            .into_any_element()
     }
 }
 
@@ -2302,6 +2480,97 @@ fn safe_stem(name: &str) -> String {
     } else {
         document::truncate_chars(trimmed, 40)
     }
+}
+
+fn provider_form(
+    cx: &mut Context<TseckApp>,
+    settings: &ConnectorSettings,
+    focused: Option<FieldId>,
+) -> gpui::Div {
+    let mut body = div().flex().flex_col().gap_4().w_full().min_w(px(0.0));
+    match settings.provider {
+        LlmProvider::OpenAi => {
+            body = body
+                .child(ui_field(
+                    cx,
+                    FieldId::OpenAiUrl,
+                    "Base URL (OpenAI-совместимый)",
+                    &settings.openai_base_url,
+                    "https://api.openai.com/v1",
+                    focused == Some(FieldId::OpenAiUrl),
+                    None,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_4()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .child(ui_field(
+                            cx,
+                            FieldId::OpenAiModel,
+                            "Модель",
+                            &settings.openai_model,
+                            "gpt-4.1-mini",
+                            focused == Some(FieldId::OpenAiModel),
+                            None,
+                        ))
+                        .child(ui_field(
+                            cx,
+                            FieldId::OpenAiKey,
+                            "API-ключ (необязательно для локальных endpoint'ов)",
+                            &settings.openai_api_key,
+                            "sk-…",
+                            focused == Some(FieldId::OpenAiKey),
+                            Some("Если поле пустое, используется переменная окружения OPENAI_API_KEY. Ключ хранится на этом устройстве."),
+                        )),
+                );
+        }
+        LlmProvider::OpenCode => {
+            body = body
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(theme::active().text_muted))
+                        .child("Использует установленный `opencode` и настроенные в нём провайдеры и модели. Путь к программе можно задать через TSCEK_OPENCODE_BIN."),
+                )
+                .child(ui_field(
+                    cx,
+                    FieldId::OpenCodeModel,
+                    "Модель (необязательно)",
+                    &settings.opencode_model,
+                    "например, provider/model",
+                    focused == Some(FieldId::OpenCodeModel),
+                    Some("Если пусто — opencode использует модель по умолчанию из своей конфигурации."),
+                ));
+        }
+        LlmProvider::ChatGpt => {
+            body = body
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(theme::active().text_muted))
+                        .child("Использует вход в ChatGPT по подписке (Plus/Pro/Team) через установленный `codex`. Путь к программе можно задать через TSCEK_CODEX_BIN."),
+                )
+                .child(ui_field(
+                    cx,
+                    FieldId::ChatGptModel,
+                    "Модель (необязательно)",
+                    &settings.chatgpt_model,
+                    "например, gpt-5",
+                    focused == Some(FieldId::ChatGptModel),
+                    Some("Если пусто — codex использует модель по умолчанию из вашего аккаунта."),
+                ));
+        }
+    }
+    body
 }
 
 fn icon(path: &'static str, size: f32, color: u32) -> impl IntoElement {

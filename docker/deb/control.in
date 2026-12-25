@@ -1,0 +1,11 @@
+Package: tseck
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: @ARCH@
+Maintainer: TSeck Maintainers <tseck@users.noreply.github.com>
+Depends: ca-certificates, libegl1, libfontconfig1, libgl1, libssl3, libvulkan1, libwayland-client0, libx11-6, libxcb1, libxkbcommon-x11-0, libxkbcommon0
+Description: TSeck — аудит технических заданий
+ Desktop-приложение для анализа технических заданий: оценка сроков по
+ направлениям, риски и несоответствия команде, вопросы по тексту ТЗ и
+ экспорт PDF-отчёта.

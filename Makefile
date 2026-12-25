@@ -18,7 +18,7 @@ help: ## Показать доступные команды
 test: ## Форматирование, clippy и тесты в Docker
 	@./docker/scripts/test.sh
 
-build: ## Собрать релизный бинарник в Docker (dist/<платформа>/tseck)
+build: ## Собрать релиз в Docker (dist/<платформа>/tseck + tseck.deb)
 	@./docker/scripts/build.sh
 
 run: ## Запустить приложение в Docker (ARGS="--version" — без дисплея)

@@ -96,6 +96,9 @@ fn sqlite_store_keeps_profile_settings_documents_and_analysis() {
         store.load_theme().expect("load saved theme"),
         tseck::theme::ThemeId::Nord
     );
+    assert!(!store.load_llm_ready().expect("fresh onboarding flag"));
+    store.mark_llm_ready().expect("mark llm ready");
+    assert!(store.load_llm_ready().expect("persisted onboarding flag"));
 
     let blocks = document::split_markdown(markdown_fixture(), false);
     let parsed = document::ParsedDocument {
@@ -112,7 +115,7 @@ fn sqlite_store_keeps_profile_settings_documents_and_analysis() {
     assert_eq!(loaded_doc.name, "tz.md");
 
     let team = store.list_members().unwrap();
-    let report = analysis::analyze(&loaded_doc, &team, &loaded);
+    let report = analysis::analyze_with_connector(&loaded_doc, &team, &loaded, None);
     store.save_analysis(&report).expect("save analysis");
     let latest = store.latest_analysis().unwrap().expect("latest analysis");
     assert_eq!(latest.document_id, loaded_doc.id);
@@ -180,7 +183,7 @@ fn report_pdf_passes_back_through_docling_with_page_anchor() {
         created_at: "2026-01-01T00:00:00Z".to_string(),
     };
     let settings = ConnectorSettings::default();
-    let report = analysis::analyze(&document, &sample_team(), &settings);
+    let report = analysis::analyze_with_connector(&document, &sample_team(), &settings, None);
     assert!(!report.requirements.is_empty());
     assert!(
         report.risks.iter().any(
