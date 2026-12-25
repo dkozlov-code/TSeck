@@ -17,6 +17,7 @@ target
 rustc-ice-*.txt
 
 # TSeck: local build artifacts exported by `make build`
+.DS_Store
 /dist
 /release
 

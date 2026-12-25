@@ -1,197 +1,2069 @@
+use std::path::{Path, PathBuf};
+
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, QuitMode,
-    Render, Styled, TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb,
-    size,
+    App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
+    QuitMode, Render, StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, px, relative, rgb, size,
 };
 use gpui_platform::application;
 
 use crate::VERSION;
+use crate::analysis;
+use crate::db::Store;
+use crate::document;
+use crate::llm;
+use crate::model::{
+    AnalysisReport, Citation, ConnectorSettings, Direction, DocumentInfo, DocumentRecord,
+    LlmProvider, MismatchItem, RiskItem, RiskSeverity, TeamMember,
+};
+use crate::report;
+use crate::theme;
 
-// "Paper notebook" palette: paper surfaces, ink text, hairlines, one accent.
-// Colour is reserved for state and risk signals, not decoration.
-const PAPER: u32 = 0xf4f0e8;
-const SURFACE: u32 = 0xfbf9f4;
-const INK: u32 = 0x1f1d1a;
-const MUTED: u32 = 0x6b655b;
-const LINE: u32 = 0xd8d1c4;
-const ACCENT: u32 = 0x2f5d50;
+// OpenCode desktop dark design tokens (see `theme.rs` for the upstream values).
+const PAPER: u32 = theme::BG_BASE;
+const SURFACE: u32 = theme::BG_LAYER_01;
+const WHITE: u32 = theme::BG_INPUT;
+const INK: u32 = theme::TEXT_BASE;
+const MUTED: u32 = theme::TEXT_MUTED;
+const FAINT: u32 = theme::TEXT_FAINT;
+const LINE: u32 = theme::BORDER_BASE;
+const ACCENT: u32 = theme::ACCENT;
+const ACCENT_TEXT: u32 = theme::TEXT_ACCENT;
+const RISK_MEDIUM: u32 = theme::WARNING_FG;
+const RADIUS_PANEL: f32 = theme::RADIUS_PANEL;
+const RADIUS_ROW: f32 = theme::RADIUS_ROW;
 
-struct TSeckApp;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Dashboard,
+    Documents,
+    Team,
+    Report,
+    Settings,
+}
 
-impl Render for TSeckApp {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+impl Tab {
+    const ALL: [Tab; 5] = [
+        Tab::Dashboard,
+        Tab::Documents,
+        Tab::Team,
+        Tab::Report,
+        Tab::Settings,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Tab::Dashboard => "tab-dashboard",
+            Tab::Documents => "tab-documents",
+            Tab::Team => "tab-team",
+            Tab::Report => "tab-report",
+            Tab::Settings => "tab-settings",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Tab::Dashboard => "Дашборд",
+            Tab::Documents => "Документы",
+            Tab::Team => "Команда",
+            Tab::Report => "Отчёт",
+            Tab::Settings => "LLM-коннектор",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldId {
+    NewRole,
+    NewStack,
+    EditRole,
+    EditStack,
+    OpenAiUrl,
+    OpenAiModel,
+    OpenAiKey,
+    OpenCodeModel,
+    ChatGptModel,
+}
+
+impl FieldId {
+    fn key(self) -> &'static str {
+        match self {
+            FieldId::NewRole => "field-new-role",
+            FieldId::NewStack => "field-new-stack",
+            FieldId::EditRole => "field-edit-role",
+            FieldId::EditStack => "field-edit-stack",
+            FieldId::OpenAiUrl => "field-openai-url",
+            FieldId::OpenAiModel => "field-openai-model",
+            FieldId::OpenAiKey => "field-openai-key",
+            FieldId::OpenCodeModel => "field-opencode-model",
+            FieldId::ChatGptModel => "field-chatgpt-model",
+        }
+    }
+}
+
+struct TseckApp {
+    store: Store,
+    tab: Tab,
+    members: Vec<TeamMember>,
+    documents: Vec<DocumentInfo>,
+    active_document: Option<DocumentRecord>,
+    analysis: Option<AnalysisReport>,
+    settings: ConnectorSettings,
+    focus_handle: FocusHandle,
+    focused_field: Option<FieldId>,
+    new_role: String,
+    new_stack: String,
+    editing_member: Option<i64>,
+    edit_role: String,
+    edit_stack: String,
+    status: Option<String>,
+    error: Option<String>,
+    busy: bool,
+}
+
+impl TseckApp {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let mut error = None;
+        let store = match Store::open(Store::default_path()) {
+            Ok(store) => store,
+            Err(open_error) => {
+                error = Some(format!(
+                    "Не удалось открыть локальную БД: {open_error}. Используется временная база."
+                ));
+                let fallback = std::env::temp_dir().join("tseck-fallback.db");
+                Store::open(&fallback).unwrap_or_else(|fallback_error| {
+                    panic!("не удалось открыть даже временную БД: {fallback_error}")
+                })
+            }
+        };
+        let members = store.list_members().unwrap_or_default();
+        let documents = store.list_documents().unwrap_or_default();
+        let settings = store.load_settings().unwrap_or_default();
+        let active_document = documents
+            .first()
+            .and_then(|info| store.get_document(info.id).ok().flatten());
+        let analysis = store.latest_analysis().unwrap_or_else(|load_error| {
+            error = Some(format!("Не удалось прочитать прошлый отчёт: {load_error}"));
+            None
+        });
+        Self {
+            store,
+            tab: Tab::Dashboard,
+            members,
+            documents,
+            active_document,
+            analysis,
+            settings,
+            focus_handle: cx.focus_handle(),
+            focused_field: None,
+            new_role: String::new(),
+            new_stack: String::new(),
+            editing_member: None,
+            edit_role: String::new(),
+            edit_stack: String::new(),
+            status: Some(format!(
+                "Локальный режим · данные: {}",
+                Store::default_path().display()
+            )),
+            error,
+            busy: false,
+        }
+    }
+
+    fn field_value_mut(&mut self, field: FieldId) -> &mut String {
+        match field {
+            FieldId::NewRole => &mut self.new_role,
+            FieldId::NewStack => &mut self.new_stack,
+            FieldId::EditRole => &mut self.edit_role,
+            FieldId::EditStack => &mut self.edit_stack,
+            FieldId::OpenAiUrl => &mut self.settings.openai_base_url,
+            FieldId::OpenAiModel => &mut self.settings.openai_model,
+            FieldId::OpenAiKey => &mut self.settings.openai_api_key,
+            FieldId::OpenCodeModel => &mut self.settings.opencode_model,
+            FieldId::ChatGptModel => &mut self.settings.chatgpt_model,
+        }
+    }
+
+    fn focus_field(&mut self, field: FieldId, window: &mut Window, cx: &mut Context<Self>) {
+        self.focused_field = Some(field);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.focused_field else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        let command = modifiers.platform || modifiers.control;
+
+        if command && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                self.field_value_mut(field).push_str(&clean);
+                cx.notify();
+            }
+            return;
+        }
+        if command || modifiers.alt {
+            return;
+        }
+        if key == "backspace" {
+            self.field_value_mut(field).pop();
+            cx.notify();
+            return;
+        }
+        if key == "escape" {
+            self.focused_field = None;
+            cx.notify();
+            return;
+        }
+        if let Some(typed) = event.keystroke.key_char.as_deref()
+            && !typed.is_empty()
+            && !typed.chars().any(char::is_control)
+        {
+            self.field_value_mut(field).push_str(typed);
+            cx.notify();
+        }
+    }
+
+    fn reload_members(&mut self) {
+        match self.store.list_members() {
+            Ok(members) => self.members = members,
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn reload_documents(&mut self) {
+        match self.store.list_documents() {
+            Ok(documents) => self.documents = documents,
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn add_member(&mut self, cx: &mut Context<Self>) {
+        match self.store.add_member(&self.new_role, &self.new_stack) {
+            Ok(member) => {
+                self.new_role.clear();
+                self.new_stack.clear();
+                self.focused_field = None;
+                self.error = None;
+                self.status = Some(format!("Участник «{}» добавлен в профиль", member.role));
+                self.reload_members();
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn begin_edit(&mut self, member: &TeamMember, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_member = Some(member.id);
+        self.edit_role = member.role.clone();
+        self.edit_stack = member.stack.clone();
+        self.focused_field = Some(FieldId::EditRole);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn save_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.editing_member else {
+            return;
+        };
+        match self
+            .store
+            .update_member(id, &self.edit_role, &self.edit_stack)
+        {
+            Ok(()) => {
+                self.editing_member = None;
+                self.focused_field = None;
+                self.error = None;
+                self.status = Some("Профиль участника обновлён".to_string());
+                self.reload_members();
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn delete_member(&mut self, id: i64, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.delete_member(id) {
+            self.error = Some(error);
+        } else {
+            if self.editing_member == Some(id) {
+                self.editing_member = None;
+                self.focused_field = None;
+            }
+            self.error = None;
+            self.status = Some("Участник удалён из профиля".to_string());
+            self.reload_members();
+        }
+        cx.notify();
+    }
+
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        match llm::build_connector(&self.settings) {
+            Ok(_) => match self.store.save_settings(&self.settings) {
+                Ok(()) => {
+                    self.focused_field = None;
+                    self.error = None;
+                    self.status = Some(format!(
+                        "Настройки сохранены: {}",
+                        self.settings.provider.title()
+                    ));
+                }
+                Err(error) => self.error = Some(error),
+            },
+            Err(error) => self.error = Some(format!("Проверьте настройки коннектора: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Выберите техническое задание".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = this.update(cx, |this, cx| this.import_paths(paths, cx));
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(format!("Не удалось открыть диалог выбора файла: {error}"));
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(format!("Диалог выбора файла прерван: {error}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.busy {
+            self.status = Some("Дождитесь завершения текущей операции".to_string());
+            cx.notify();
+            return;
+        }
+        let files: Vec<PathBuf> = paths.into_iter().filter(|path| path.is_file()).collect();
+        if files.is_empty() {
+            self.error = Some("Файлы не выбраны или путь не является файлом".to_string());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.status = Some(format!("Docling разбирает файлов: {}…", files.len()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let mut parsed = Vec::new();
+                    let mut errors = Vec::new();
+                    for path in files {
+                        match document::parse_file(&path) {
+                            Ok(document) => parsed.push(document),
+                            Err(error) => errors.push(error),
+                        }
+                    }
+                    (parsed, errors)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                let (parsed, mut errors) = outcome;
+                let mut last_saved: Option<DocumentRecord> = None;
+                for item in parsed {
+                    match this.store.insert_document(&item) {
+                        Ok(record) => last_saved = Some(record),
+                        Err(error) => errors.push(error),
+                    }
+                }
+                self_after_import(this, last_saved, errors, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn select_document(&mut self, id: i64, cx: &mut Context<Self>) {
+        match self.store.get_document(id) {
+            Ok(Some(document)) => {
+                self.analysis =
+                    self.store
+                        .latest_analysis_for_document(id)
+                        .unwrap_or_else(|error| {
+                            self.error = Some(error);
+                            None
+                        });
+                self.status = Some(format!("Открыт документ «{}»", document.name));
+                self.active_document = Some(document);
+                self.error = None;
+            }
+            Ok(None) => self.error = Some("Документ не найден в локальной БД".to_string()),
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn delete_document(&mut self, id: i64, cx: &mut Context<Self>) {
+        match self.store.delete_document(id) {
+            Ok(()) => {
+                if self
+                    .active_document
+                    .as_ref()
+                    .is_some_and(|doc| doc.id == id)
+                {
+                    self.active_document = None;
+                    self.analysis = None;
+                }
+                self.error = None;
+                self.status = Some("Документ и его анализы удалены".to_string());
+                self.reload_documents();
+                if self.active_document.is_none() {
+                    self.active_document = self
+                        .documents
+                        .first()
+                        .and_then(|info| self.store.get_document(info.id).ok().flatten());
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn start_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(document) = self.active_document.clone() else {
+            self.error =
+                Some("Сначала загрузите и выберите документ на вкладке «Документы»".into());
+            cx.notify();
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        self.status = Some(format!(
+            "Анализирую «{}» · {}…",
+            document.name,
+            self.settings.provider.title()
+        ));
+        cx.notify();
+        let members = self.members.clone();
+        let settings = self.settings.clone();
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let (report, save_result) = cx
+                .background_spawn(async move {
+                    let report = analysis::analyze(&document, &members, &settings);
+                    let save_result = store.save_analysis(&report);
+                    (report, save_result)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                self_after_analysis(this, report, save_result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn export_pdf(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(report) = self.analysis.clone() else {
+            self.error = Some("Нет рассчитанного отчёта: сначала запустите анализ".into());
+            cx.notify();
+            return;
+        };
+        let directory = export_directory();
+        let suggested = format!("tseck-report-{}.pdf", safe_stem(&report.document_name));
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+        self.busy = true;
+        self.error = None;
+        self.status = Some("Выберите место сохранения PDF…".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = receiver.await;
+            let path = match outcome {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.busy = false;
+                        this.status = Some("Сохранение PDF отменено".to_string());
+                        cx.notify();
+                    });
+                    return;
+                }
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.busy = false;
+                        this.error = Some(format!("Диалог сохранения недоступен: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.busy = false;
+                        this.error = Some(format!("Диалог сохранения прерван: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let path_for_write = path.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let pdf = report::render_pdf(&report)?;
+                    std::fs::write(&path_for_write, pdf).map_err(|error| {
+                        format!("не удалось записать {}: {error}", path_for_write.display())
+                    })?;
+                    Ok::<PathBuf, String>(path_for_write)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(path) => {
+                        this.tab = Tab::Report;
+                        this.error = None;
+                        this.status = Some(format!("PDF сохранён: {}", path.display()));
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_header(&self) -> impl IntoElement {
+        let dot = if self.busy {
+            theme::WARNING_FG
+        } else {
+            theme::SUCCESS_FG
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(52.0))
+            .px_4()
+            .bg(rgb(PAPER))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::RADIUS_ROW))
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(theme::WHITE))
+                            .font_weight(FontWeight::BOLD)
+                            .child("T"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("TSeck"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(FAINT))
+                                    .child("аудитор технического задания"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(28.0))
+                            .px_3()
+                            .rounded(px(theme::RADIUS_ROW))
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(div().size(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
+                            .child(self.settings.provider.title()),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::FONT_MONO)
+                            .text_xs()
+                            .text_color(rgb(FAINT))
+                            .child(format!("v{VERSION}")),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut nav = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(204.0))
+            .h_full()
+            .p_3()
+            .border_r_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(theme::BG_DEEP));
+        for tab in Tab::ALL {
+            let active = self.tab == tab;
+            let listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.tab = tab;
+                cx.notify();
+            });
+            let count = match tab {
+                Tab::Documents => Some(self.documents.len()),
+                Tab::Team => Some(self.members.len()),
+                _ => None,
+            };
+            nav = nav.child(
+                div()
+                    .id(tab.key())
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(theme::RADIUS_ROW))
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .bg(rgb(if active { SURFACE } else { theme::BG_DEEP }))
+                    .text_color(rgb(if active { INK } else { MUTED }))
+                    .hover(|style| style.bg(rgb(SURFACE)).text_color(rgb(INK)))
+                    .child(tab.title())
+                    .when_some(count, |this, count| {
+                        this.child(
+                            div()
+                                .font_family(theme::FONT_MONO)
+                                .text_xs()
+                                .text_color(rgb(if active { ACCENT_TEXT } else { FAINT }))
+                                .child(count.to_string()),
+                        )
+                    })
+                    .on_click(listener),
+            );
+        }
+        nav.child(div().flex_1()).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_2()
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(theme::SUCCESS_FG)),
+                )
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child("local · SQLite + Docling"),
+                ),
+        )
+    }
+
+    fn render_footer(&self) -> impl IntoElement {
+        let (text, color, dot) = if let Some(error) = &self.error {
+            (error.clone(), theme::DANGER_FG, theme::DANGER_FG)
+        } else if self.busy {
+            (
+                self.status
+                    .clone()
+                    .unwrap_or_else(|| "Выполняется…".to_string()),
+                theme::WARNING_FG,
+                theme::WARNING_FG,
+            )
+        } else {
+            (
+                self.status.clone().unwrap_or_default(),
+                MUTED,
+                theme::SUCCESS_FG,
+            )
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(30.0))
+            .px_4()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(theme::BG_DEEP))
+            .child(div().size(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(color))
+                    .child(if text.is_empty() {
+                        "Готово".to_string()
+                    } else {
+                        text
+                    }),
+            )
+    }
+
+    fn render_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.tab {
+            Tab::Dashboard => self.render_dashboard(cx).into_any_element(),
+            Tab::Documents => self.render_documents(cx).into_any_element(),
+            Tab::Team => self.render_team(cx).into_any_element(),
+            Tab::Report => self.render_report(cx).into_any_element(),
+            Tab::Settings => self.render_settings(cx).into_any_element(),
+        }
+    }
+
+    fn render_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = page_column("Дашборд", "Оценка выполнимости ТЗ силами вашей команды");
+        let Some(document) = &self.active_document else {
+            return page.child(empty_state(
+                "Пока нет документа",
+                "Откройте вкладку «Документы», перетащите ТЗ (PDF/DOCX) в зону загрузки или выберите файл.",
+            ));
+        };
+        let Some(report) = &self.analysis else {
+            let profile_hint = if self.members.is_empty() {
+                "Профиль команды пуст — оценка будет пессимистичной, добавьте участников на вкладке «Команда»."
+            } else {
+                "Профиль команды загружен."
+            };
+            return page
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .p_5()
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .rounded(px(RADIUS_ROW))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(format!("Документ: {}", document.name)))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(MUTED))
+                                        .child(format!(
+                                            "{} блоков · {} · {}",
+                                            document.blocks.len(),
+                                            document.format.to_uppercase(),
+                                            profile_hint
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div().flex().gap_2().child(ui_button(
+                                "dashboard-analyze",
+                                "Запустить анализ",
+                                true,
+                                self.busy,
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
+                            )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(format!(
+                            "Коннектор: {}. Документ уже разобран; анализ рассчитает часы по направлениям, риски и несоответствия профилю.",
+                            self.settings.provider.title()
+                        )),
+                );
+        };
+
+        let top_risks = report.risks.iter().take(4);
+        page.child(
+            div()
+                .flex()
+                .gap_4()
+                .child(kpi_card(
+                    "Трудозатраты",
+                    &format!("{:.1} ч", report.total_hours),
+                    "сумма по направлениям",
+                ))
+                .child(kpi_card(
+                    "Вероятность выполнения",
+                    &format!("{:.0}%", report.probability * 100.0),
+                    &report.provider,
+                ))
+                .child(kpi_card(
+                    "Уверенность",
+                    &format!("{:.0}%", report.confidence * 100.0),
+                    &format!("покрытие {:.0}%", report.coverage * 100.0),
+                ))
+                .child(kpi_card(
+                    "Риски и несоответствия",
+                    &format!("{}", report.risks.len() + report.mismatches.len()),
+                    &format!(
+                        "{} риск. · {} несоответ.",
+                        report.risks.len(),
+                        report.mismatches.len()
+                    ),
+                )),
+        )
+        .child(hours_chart(report))
+        .child(
+            div()
+                .flex()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_4()
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .rounded(px(RADIUS_ROW))
+                        .child(div().text_sm().child("Ключевые риски"))
+                        .when(report.risks.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("Явных рисков не найдено"),
+                            )
+                        })
+                        .children(top_risks.map(risk_card)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_4()
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .rounded(px(RADIUS_ROW))
+                        .child(div().text_sm().child("Несоответствия профилю"))
+                        .when(report.mismatches.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("Профиль покрывает требования"),
+                            )
+                        })
+                        .children(report.mismatches.iter().take(4).map(mismatch_card)),
+                ),
+        )
+        .child(div().flex().gap_2().child(ui_button(
+            "dashboard-to-report",
+            "Открыть полный отчёт",
+            false,
+            false,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.tab = Tab::Report;
+                cx.notify();
+            }),
+        )))
+    }
+
+    fn render_documents(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = page_column(
+            "Документы",
+            "Docling · PDF с текстовым слоем, DOCX, Markdown, HTML, текст",
+        );
+        let drop_listener = cx.listener(|this, paths: &ExternalPaths, _, cx| {
+            this.import_paths(paths.paths().to_vec(), cx);
+        });
+        let choose = ui_button(
+            "doc-choose-file",
+            "Выбрать файл…",
+            true,
+            self.busy,
+            cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx)),
+        );
+        let mut docs = div().flex().flex_col().gap_1();
+        if self.documents.is_empty() {
+            docs = docs.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Загруженных документов пока нет"),
+            );
+        }
+        for info in &self.documents {
+            let id = info.id;
+            let is_active = self
+                .active_document
+                .as_ref()
+                .is_some_and(|doc| doc.id == id);
+            docs = docs.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(RADIUS_ROW))
+                    .border_1()
+                    .border_color(rgb(if is_active { ACCENT } else { LINE }))
+                    .bg(rgb(if is_active { PAPER } else { WHITE }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .child(div().text_sm().child(info.name.clone()))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                "{} · {} блоков · {}",
+                                info.format.to_uppercase(),
+                                info.block_count,
+                                document::truncate_chars(&info.source_path, 70)
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(ui_button(
+                                id_key("doc-open", id),
+                                "Открыть",
+                                false,
+                                false,
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.select_document(id, cx)
+                                }),
+                            ))
+                            .child(ui_button(
+                                id_key("doc-delete", id),
+                                "Удалить",
+                                false,
+                                self.busy,
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.delete_document(id, cx)
+                                }),
+                            )),
+                    ),
+            );
+        }
+
+        page.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .p_5()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_dashed()
+                .border_color(rgb(theme::BORDER_STRONG))
+                .rounded(px(RADIUS_PANEL))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ACCENT_TEXT))
+                                .child("Перетащите ТЗ сюда"),
+                        )
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(
+                            "Файл остаётся на этом устройстве; разбор идёт локально через Docling",
+                        ))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(
+                            "PDF без текстового слоя (сканы) требуют OCR и пока не поддерживаются",
+                        )),
+                )
+                .child(choose)
+                .on_drop(drop_listener),
+        )
+        .child(div().text_sm().child("Загруженные документы"))
+        .child(docs)
+        .child(if let Some(document) = &self.active_document {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded(px(RADIUS_ROW))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("Активный документ: {}", document.name)),
+                        )
+                        .child(ui_button(
+                            "doc-analyze",
+                            "Анализировать",
+                            true,
+                            self.busy,
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
+                        )),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                    "Markdown-выжимка ({} строк):",
+                    document.markdown.lines().count()
+                )))
+                .child(
+                    div()
+                        .p_3()
+                        .bg(rgb(WHITE))
+                        .rounded(px(RADIUS_ROW))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .text_xs()
+                        .child(document::truncate_chars(document.markdown.trim(), 1400)),
+                )
+        } else {
+            empty_state(
+                "Документ не выбран",
+                "Загрузите ТЗ или выберите его из списка выше.",
+            )
+        })
+    }
+
+    fn render_team(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = page_column(
+            "Команда",
+            "Профиль хранится в SQLite: должность + описание стека и опыта",
+        );
+        let mut list = div().flex().flex_col().gap_2();
+        if self.members.is_empty() {
+            list = list.child(empty_state(
+                "Профиль команды пуст",
+                "Добавьте хотя бы одного участника: должность и стек/опыт. Без профиля анализ выдаст максимум несоответствий.",
+            ));
+        }
+        for member in &self.members {
+            let id = member.id;
+            let card = if self.editing_member == Some(id) {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(rgb(ACCENT))
+                    .rounded(px(RADIUS_ROW))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(ui_field(
+                                cx,
+                                FieldId::EditRole,
+                                "Должность",
+                                &self.edit_role,
+                                "Например: Backend-разработчик",
+                                self.focused_field == Some(FieldId::EditRole),
+                                None,
+                            ))
+                            .child(ui_field(
+                                cx,
+                                FieldId::EditStack,
+                                "Стек и опыт",
+                                &self.edit_stack,
+                                "Python, FastAPI, PostgreSQL; 6 лет",
+                                self.focused_field == Some(FieldId::EditStack),
+                                None,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(ui_button(
+                                "member-save",
+                                "Сохранить",
+                                true,
+                                false,
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.save_edit(cx)),
+                            ))
+                            .child(ui_button(
+                                "member-cancel",
+                                "Отмена",
+                                false,
+                                false,
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.editing_member = None;
+                                    this.focused_field = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_4()
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(RADIUS_ROW))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(div().text_sm().child(member.role.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(member.stack.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(ui_button(
+                                id_key("member-edit", id),
+                                "Изменить",
+                                false,
+                                false,
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    if let Some(member) =
+                                        this.members.iter().find(|member| member.id == id).cloned()
+                                    {
+                                        this.begin_edit(&member, window, cx);
+                                    }
+                                }),
+                            ))
+                            .child(ui_button(
+                                id_key("member-delete", id),
+                                "Удалить",
+                                false,
+                                self.busy,
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.delete_member(id, cx)
+                                }),
+                            )),
+                    )
+            };
+            list = list.child(card);
+        }
+
+        page.child(list).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded(px(RADIUS_ROW))
+                .child(div().text_sm().child("Добавить участника"))
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(ui_field(
+                            cx,
+                            FieldId::NewRole,
+                            "Должность",
+                            &self.new_role,
+                            "Например: Frontend-разработчик",
+                            self.focused_field == Some(FieldId::NewRole),
+                            None,
+                        ))
+                        .child(ui_field(
+                            cx,
+                            FieldId::NewStack,
+                            "Стек и опыт",
+                            &self.new_stack,
+                            "React, TypeScript; 4 года",
+                            self.focused_field == Some(FieldId::NewStack),
+                            None,
+                        )),
+                )
+                .child(div().child(ui_button(
+                    "member-add",
+                    "Добавить в профиль",
+                    true,
+                    self.busy,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.add_member(cx)),
+                ))),
+        )
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = page_column(
+            "LLM-коннектор",
+            "OpenAI API URL · opencode CLI · ChatGPT (Codex CLI) · или локальная эвристика",
+        );
+        let mut providers = div().flex().flex_wrap().gap_2();
+        for provider in [
+            LlmProvider::Heuristic,
+            LlmProvider::OpenAi,
+            LlmProvider::OpenCode,
+            LlmProvider::ChatGpt,
+        ] {
+            let selected = self.settings.provider == provider;
+            providers = providers.child(ui_button(
+                provider.key(),
+                provider.title(),
+                selected,
+                self.busy,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.settings.provider = provider;
+                    cx.notify();
+                }),
+            ));
+        }
+        let mut body = div().flex().flex_col().gap_3();
+        match self.settings.provider {
+            LlmProvider::Heuristic => {
+                body = body.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("Детерминированная оценка по ключевым словам, объёму и сложности. Работает офлайн, без ключей и сети. Подходит как базовая оценка и fallback, если LLM недоступен."),
+                );
+            }
+            LlmProvider::OpenAi => {
+                body = body
+                    .child(ui_field(
+                        cx,
+                        FieldId::OpenAiUrl,
+                        "Base URL (OpenAI-совместимый)",
+                        &self.settings.openai_base_url,
+                        "https://api.openai.com/v1",
+                        self.focused_field == Some(FieldId::OpenAiUrl),
+                        Some("Подходит OpenAI, корпоративный шлюз, vLLM/Ollama/llama.cpp с OpenAI API. Путь /chat/completions добавится автоматически."),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(ui_field(
+                                cx,
+                                FieldId::OpenAiModel,
+                                "Модель",
+                                &self.settings.openai_model,
+                                "gpt-4.1-mini",
+                                self.focused_field == Some(FieldId::OpenAiModel),
+                                None,
+                            ))
+                            .child(ui_field(
+                                cx,
+                                FieldId::OpenAiKey,
+                                "API-ключ (необязательно для локальных endpoint'ов)",
+                                &self.settings.openai_api_key,
+                                "sk-…",
+                                self.focused_field == Some(FieldId::OpenAiKey),
+                                Some("Если поле пустое, используется переменная окружения OPENAI_API_KEY. Ключ хранится локально в SQLite."),
+                            )),
+                    );
+            }
+            LlmProvider::OpenCode => {
+                body = body
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child("TSeck вызывает локальный CLI `opencode run` и использует ваши уже настроенные провайдеры и модели opencode. Установите opencode и авторизуйтесь в нём; при необходимости переопределите путь к бинарнику переменной TSCEK_OPENCODE_BIN."),
+                    )
+                    .child(ui_field(
+                        cx,
+                        FieldId::OpenCodeModel,
+                        "Модель (необязательно)",
+                        &self.settings.opencode_model,
+                        "например, provider/model",
+                        self.focused_field == Some(FieldId::OpenCodeModel),
+                        Some("Если пусто — opencode использует модель по умолчанию из своей конфигурации."),
+                    ));
+            }
+            LlmProvider::ChatGpt => {
+                body = body
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child("TSeck вызывает локальный CLI `codex exec` — он использует вход в ChatGPT по подписке (Plus/Pro/Team). Установите codex и выполните вход в аккаунт; путь к бинарнику можно задать через TSCEK_CODEX_BIN."),
+                    )
+                    .child(ui_field(
+                        cx,
+                        FieldId::ChatGptModel,
+                        "Модель (необязательно)",
+                        &self.settings.chatgpt_model,
+                        "например, gpt-5",
+                        self.focused_field == Some(FieldId::ChatGptModel),
+                        Some("Если пусто — codex использует модель по умолчанию из вашего аккаунта."),
+                    ));
+            }
+        }
+        body = body.child(div().flex().items_center().gap_3().child(ui_button(
+            "settings-save",
+            "Сохранить настройки",
+            true,
+            self.busy,
+            cx.listener(|this, _: &ClickEvent, _, cx| this.save_settings(cx)),
+        )));
+        page.child(providers).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_5()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded(px(RADIUS_ROW))
+                .child(body),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child("Секреты не отправляются в отчёт и не покидают устройство, кроме прямого запроса к выбранному вами API. Для opencode/ChatGPT запросы идут через локальные CLI."),
+        )
+    }
+
+    fn render_report(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = page_column(
+            "Отчёт",
+            "Полная оценка с цитатами и экспортом в PDF через Typst",
+        );
+        let Some(report) = &self.analysis else {
+            return page.child(empty_state(
+                "Отчёт ещё не рассчитан",
+                "Загрузите ТЗ на вкладке «Документы» и нажмите «Запустить анализ».",
+            ));
+        };
+        let mut directions = div().flex().flex_col().gap_2();
+        for item in &report.directions {
+            directions =
+                directions.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().w(px(88.0)).text_sm().child(item.direction.title()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(8.0))
+                                .bg(rgb(theme::BG_LAYER_02))
+                                .rounded(px(4.0))
+                                .child(div().h(px(8.0)).rounded(px(4.0)).bg(rgb(ACCENT)).w(
+                                    relative(
+                                        (item.hours / report.total_hours.max(0.1)).clamp(0.0, 1.0),
+                                    ),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .text_sm()
+                                .child(format!("{:.1} ч", item.hours)),
+                        )
+                        .child(
+                            div()
+                                .w(px(100.0))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!(
+                                    "{:.0}% · {} тр.",
+                                    item.confidence * 100.0,
+                                    item.requirement_count
+                                )),
+                        ),
+                );
+        }
+        let mut risks = div().flex().flex_col().gap_2();
+        if report.risks.is_empty() {
+            risks = risks.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Риски не обнаружены"),
+            );
+        }
+        for risk in &report.risks {
+            risks = risks.child(risk_card(risk));
+        }
+        let mut mismatches = div().flex().flex_col().gap_2();
+        if report.mismatches.is_empty() {
+            mismatches = mismatches.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Несоответствий профилю нет"),
+            );
+        }
+        for mismatch in &report.mismatches {
+            mismatches = mismatches.child(mismatch_card(mismatch));
+        }
+        let mut warnings = div().flex().flex_col().gap_1();
+        if !report.warnings.is_empty() {
+            warnings = warnings.child(div().text_sm().child("Предупреждения"));
+            for warning in &report.warnings {
+                warnings = warnings.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(RISK_MEDIUM))
+                        .child(warning.clone()),
+                );
+            }
+        }
+
+        page.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(report.document_name.clone()),
+                        )
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                    "{} · {} · {}",
+                                    report.provider,
+                                    report.generated_at.get(..19).unwrap_or(&report.generated_at),
+                                    document_date_label(&report.generated_at)
+                                )))
+                        .child(div().text_sm().child(report.summary.clone())),
+                )
+                .child(ui_button(
+                    "report-export-pdf",
+                    "Экспортировать PDF…",
+                    true,
+                    self.busy,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.export_pdf(cx)),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded(px(RADIUS_ROW))
+                .child(div().text_sm().child("Часы по направлениям"))
+                .child(directions)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(report.probability_formula.clone()),
+                ),
+        )
+        .child(risk_section("Риски и противоречия", risks))
+        .child(risk_section("Несоответствия профилю команды", mismatches))
+        .child(div().flex().flex_col().gap_1().child(warnings))
+    }
+}
+
+impl Render for TseckApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(PAPER))
             .text_color(rgb(INK))
-            .child(header())
+            .font_family(theme::FONT_UI)
+            .text_sm()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(self.render_header())
             .child(
                 div()
                     .flex()
-                    .flex_col()
                     .flex_1()
-                    .gap_5()
-                    .px_8()
-                    .py_6()
-                    .child(drop_zone())
+                    .min_h(px(0.0))
+                    .child(self.render_sidebar(cx))
                     .child(
                         div()
-                            .flex()
-                            .gap_4()
-                            .child(stat_card(
-                                "Профиль команды",
-                                "не заполнен",
-                                "Должности, стек и опыт — в SQLite",
-                            ))
-                            .child(stat_card(
-                                "Документы",
-                                "0",
-                                "PDF, DOCX и сканы через Docling",
-                            ))
-                            .child(stat_card(
-                                "Вероятность выполнения",
-                                "—",
-                                "Появится после анализа требований",
-                            )),
-                    )
-                    .child(roadmap()),
+                            .id("main-scroll")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .bg(rgb(PAPER))
+                            .overflow_y_scroll()
+                            .child(self.render_tab(cx)),
+                    ),
             )
+            .child(self.render_footer())
     }
 }
 
-fn header() -> impl IntoElement {
+impl Focusable for TseckApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+fn self_after_import(
+    app: &mut TseckApp,
+    saved: Option<DocumentRecord>,
+    errors: Vec<String>,
+    cx: &mut Context<TseckApp>,
+) {
+    app.reload_documents();
+    if let Some(document) = saved {
+        app.status = Some(format!(
+            "Документ «{}» разобран: {} блоков",
+            document.name,
+            document.blocks.len()
+        ));
+        app.active_document = Some(document.clone());
+        app.analysis = app
+            .store
+            .latest_analysis_for_document(document.id)
+            .unwrap_or(None);
+        app.tab = Tab::Documents;
+    }
+    if !errors.is_empty() {
+        app.error = Some(errors.join(" · "));
+    } else {
+        app.error = None;
+    }
+    cx.notify();
+}
+
+fn self_after_analysis(
+    app: &mut TseckApp,
+    report: AnalysisReport,
+    save_result: Result<i64, String>,
+    cx: &mut Context<TseckApp>,
+) {
+    match save_result {
+        Ok(_) => {
+            app.status = Some(format!(
+                "Анализ готов: {:.1} ч, вероятность {:.0}%",
+                report.total_hours,
+                report.probability * 100.0
+            ));
+            app.error = None;
+            app.tab = Tab::Dashboard;
+        }
+        Err(error) => {
+            app.error = Some(format!("Отчёт рассчитан, но не сохранён в SQLite: {error}"));
+        }
+    }
+    app.analysis = Some(report);
+    cx.notify();
+}
+
+fn id_key(prefix: &'static str, id: i64) -> String {
+    format!("{prefix}-{id}")
+}
+
+fn export_directory() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() { downloads } else { home }
+}
+
+fn safe_stem(name: &str) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("document");
+    let cleaned: String = stem
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { '-' })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "document".to_string()
+    } else {
+        document::truncate_chars(trimmed, 40)
+    }
+}
+
+fn page_column(title: &'static str, subtitle: &'static str) -> gpui::Div {
+    div().flex().flex_col().gap_4().p_6().child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(subtitle)),
+    )
+}
+
+fn empty_state(title: &'static str, detail: &'static str) -> gpui::Div {
     div()
         .flex()
+        .flex_col()
+        .gap_2()
+        .p_6()
         .items_center()
-        .justify_between()
-        .px_8()
-        .py_4()
-        .border_b_1()
+        .justify_center()
+        .bg(rgb(SURFACE))
+        .border_1()
         .border_color(rgb(LINE))
+        .rounded(px(RADIUS_PANEL))
         .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(div().text_xs().text_color(rgb(MUTED)).child(detail))
+}
+
+fn kpi_card(label: &'static str, value: &str, hint: &str) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_4()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(LINE))
+        .rounded(px(RADIUS_PANEL))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(FAINT))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_2xl()
+                .font_family(theme::FONT_MONO)
+                .font_weight(FontWeight::BOLD)
+                .child(value.to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(hint.to_string()),
+        )
+}
+
+fn hours_chart(report: &AnalysisReport) -> impl IntoElement {
+    let max = report
+        .directions
+        .iter()
+        .map(|item| item.hours)
+        .fold(0.0f32, f32::max)
+        .max(0.1);
+    let mut chart = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(LINE))
+        .rounded(px(RADIUS_PANEL))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Часы по направлениям"),
+        );
+    for direction in Direction::ALL {
+        let item = report
+            .directions
+            .iter()
+            .find(|item| item.direction == direction);
+        let (hours, confidence, count) = item
+            .map(|item| (item.hours, item.confidence, item.requirement_count))
+            .unwrap_or((0.0, 0.0, 0));
+        let pct = (hours / max).clamp(0.0, 1.0);
+        chart = chart.child(
             div()
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().text_2xl().child("TSeck"))
+                .child(
+                    div()
+                        .w(px(84.0))
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(direction.title()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(8.0))
+                        .bg(rgb(theme::BG_LAYER_02))
+                        .rounded(px(4.0))
+                        .child(
+                            div()
+                                .h(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(if hours > 0.0 {
+                                    ACCENT
+                                } else {
+                                    theme::BG_LAYER_03
+                                }))
+                                .w(relative(pct)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(68.0))
+                        .text_xs()
+                        .text_color(rgb(INK))
+                        .font_family(theme::FONT_MONO)
+                        .child(format!("{hours:.1} ч")),
+                )
+                .child(
+                    div()
+                        .w(px(116.0))
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .font_family(theme::FONT_MONO)
+                        .child(format!("{count} тр · {:.0}%", confidence * 100.0)),
+                ),
+        );
+    }
+    chart
+}
+
+fn risk_section(title: &'static str, body: impl IntoElement) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_4()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(LINE))
+        .rounded(px(RADIUS_PANEL))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(FAINT))
+                .child(title),
+        )
+        .child(body)
+}
+
+fn risk_card(risk: &RiskItem) -> impl IntoElement {
+    let (bg, border, fg) = theme::state_style(risk.severity);
+    let mut card = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .rounded(px(RADIUS_ROW))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child("аудитор технического задания"),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(risk.title.clone()),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .bg(rgb(theme::BG_DEEP))
+                        .font_family(theme::FONT_MONO)
+                        .text_xs()
+                        .text_color(rgb(fg))
+                        .child(format!("риск · {}", risk.severity.title())),
                 ),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(rgb(MUTED))
-                .child(format!("v{VERSION} · локальный режим")),
-        )
+                .child(risk.detail.clone()),
+        );
+    for citation in risk.citations.iter().take(3) {
+        card = card.child(citation_line(citation));
+    }
+    card
 }
 
-fn drop_zone() -> impl IntoElement {
-    div()
-        .id("dropzone")
+fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
+    let (_, _, fg) = theme::state_style(RiskSeverity::Medium);
+    let mut card = div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
-        .items_center()
-        .justify_center()
         .gap_2()
-        .w_full()
-        .h(px(176.0))
-        .bg(rgb(SURFACE))
+        .p_3()
+        .bg(rgb(theme::BG_LAYER_02))
         .border_1()
-        .border_dashed()
         .border_color(rgb(LINE))
-        .rounded_lg()
+        .rounded(px(RADIUS_ROW))
         .child(
             div()
-                .text_lg()
-                .text_color(rgb(ACCENT))
-                .child("Перетащите ТЗ сюда"),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(MUTED))
-                .child("PDF · DOCX · сканы — файл остаётся на этом устройстве"),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(mismatch.title.clone()),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .bg(rgb(theme::WARNING_BG))
+                        .font_family(theme::FONT_MONO)
+                        .text_xs()
+                        .text_color(rgb(fg))
+                        .child("профиль"),
+                ),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(rgb(MUTED))
-                .child("Загрузка и разбор документа подключаются на этапе 1"),
-        )
+                .child(mismatch.detail.clone()),
+        );
+    if !mismatch.missing_skills.is_empty() {
+        card = card.child(div().text_xs().text_color(rgb(INK)).child(format!(
+            "Не указано в профиле: {}",
+            mismatch.missing_skills.join(", ")
+        )));
+    }
+    for citation in mismatch.citations.iter().take(2) {
+        card = card.child(citation_line(citation));
+    }
+    card
 }
 
-fn stat_card(label: &'static str, value: &'static str, hint: &'static str) -> impl IntoElement {
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_5()
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(rgb(LINE))
-        .rounded_md()
-        .child(div().text_xs().text_color(rgb(MUTED)).child(label))
-        .child(div().text_2xl().child(value))
-        .child(div().text_sm().text_color(rgb(MUTED)).child(hint))
-}
-
-fn roadmap() -> impl IntoElement {
+fn citation_line(citation: &Citation) -> impl IntoElement {
     div()
         .flex()
-        .flex_col()
-        .flex_1()
-        .gap_3()
-        .p_5()
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(rgb(LINE))
-        .rounded_md()
-        .child(div().text_lg().child("План работ"))
-        .child(roadmap_item(
-            "Этап 1",
-            "Парсинг документа",
-            "Dropzone, DoclingDocument → Markdown/JSON, ручная правка текста.",
-        ))
-        .child(roadmap_item(
-            "Этап 2",
-            "Профиль команды и системные промпты",
-            "SQLite-профиль, маршрутизация смысловых блоков по направлениям.",
-        ))
-        .child(roadmap_item(
-            "Этап 3",
-            "Анализ, дашборд и экспорт",
-            "Часы по направлениям, риски с цитатами, отчёт в PDF через Typst.",
-        ))
-}
-
-fn roadmap_item(
-    stage: &'static str,
-    title: &'static str,
-    detail: &'static str,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .pt_3()
-        .border_t_1()
-        .border_color(rgb(LINE))
+        .items_start()
+        .gap_2()
+        .text_xs()
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().text_xs().text_color(rgb(ACCENT)).child(stage))
-                .child(div().text_sm().child(title)),
+                .flex_1()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_color(rgb(FAINT))
+                .child(format!("«{}»", citation.quote)),
         )
-        .child(div().text_xs().text_color(rgb(MUTED)).child(detail))
+        .child(
+            div()
+                .flex_none()
+                .font_family(theme::FONT_MONO)
+                .text_color(rgb(ACCENT_TEXT))
+                .child(citation.anchor_label()),
+        )
+}
+
+fn document_date_label(iso: &str) -> &str {
+    iso.get(..10).unwrap_or(iso)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ui_field(
+    cx: &mut Context<TseckApp>,
+    field: FieldId,
+    label: &'static str,
+    value: &str,
+    placeholder: &'static str,
+    focused: bool,
+    hint: Option<&'static str>,
+) -> impl IntoElement {
+    let listener = cx.listener(move |this, _: &ClickEvent, window, cx| {
+        this.focus_field(field, window, cx);
+    });
+    let (shown, shown_color) = if value.is_empty() {
+        (placeholder.to_string(), FAINT)
+    } else {
+        (value.to_string(), INK)
+    };
+    let mut wrapper = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .flex_1()
+        .min_w(px(180.0))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(FAINT))
+                .child(label),
+        )
+        .child(
+            div()
+                .id(field.key())
+                .w_full()
+                .min_h(px(34.0))
+                .px_3()
+                .py_2()
+                .bg(rgb(WHITE))
+                .border_1()
+                .border_color(rgb(if focused { theme::TEXT_ACCENT } else { LINE }))
+                .rounded(px(RADIUS_ROW))
+                .text_sm()
+                .text_color(rgb(shown_color))
+                .cursor_pointer()
+                .child(shown)
+                .on_click(listener),
+        );
+    if let Some(hint) = hint {
+        wrapper = wrapper.child(div().text_xs().text_color(rgb(FAINT)).child(hint));
+    }
+    wrapper
+}
+
+fn ui_button(
+    id: impl Into<String>,
+    label: &'static str,
+    primary: bool,
+    disabled: bool,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let id: String = id.into();
+    let mut button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(32.0))
+        .px_3()
+        .rounded(px(RADIUS_ROW))
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM);
+    if primary {
+        button = button.bg(rgb(ACCENT)).text_color(rgb(theme::WHITE));
+    } else {
+        button = button
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(LINE))
+            .text_color(rgb(INK));
+    }
+    if disabled {
+        button = button.opacity(0.45);
+    } else {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| {
+                if primary {
+                    style.bg(rgb(theme::ACCENT_HOVER))
+                } else {
+                    style
+                        .bg(rgb(theme::BG_LAYER_02))
+                        .border_color(rgb(theme::BORDER_STRONG))
+                }
+            })
+            .on_click(handler);
+    }
+    button.child(label)
 }
 
 /// Open the TSeck dashboard window.
@@ -199,7 +2071,8 @@ pub fn run() {
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(1120.0), px(760.0)), cx);
+            theme::install_fonts(cx);
+            let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -210,7 +2083,7 @@ pub fn run() {
                     app_id: Some("ru.tseck.app".to_string()),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|_| TSeckApp),
+                |_window, cx| cx.new(TseckApp::new),
             )
             .detach_and_log_err(cx);
             cx.activate(true);

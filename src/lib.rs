@@ -3,8 +3,15 @@
 //! The crate is split into a small library (CLI parsing, version metadata and the
 //! GPUI application shell) and a thin binary entry point.
 
+pub mod analysis;
 pub mod app;
 pub mod cli;
+pub mod db;
+pub mod document;
+pub mod llm;
+pub mod model;
+pub mod report;
+pub mod theme;
 
 /// Product name shown in the UI, CLI and release artifacts.
 pub const APP_NAME: &str = "TSeck";

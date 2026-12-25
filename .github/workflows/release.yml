@@ -134,15 +134,23 @@ jobs:
         with:
           key: ${{ matrix.artifact }}
 
-      - name: Build native binary
-        if: matrix.kind != 'docker'
+      - name: Build Windows binary
+        if: matrix.kind == 'windows'
         env:
           TSCEK_VERSION: ${{ needs.version.outputs.version }}
         run: |
           cargo build --release --locked --target ${{ matrix.target }}
 
+      - name: Build macOS app bundle
+        if: matrix.kind == 'macos'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TSCEK_TARGET: ${{ matrix.target }}
+        run: ./docker/scripts/macos-app.sh
+
       # ----- Common: stage + upload ---------------------------------------
       - name: Stage artifact
+        if: matrix.kind != 'macos'
         env:
           TAG: ${{ needs.version.outputs.tag }}
         run: |
@@ -157,6 +165,17 @@ jobs:
           chmod +x "$dst" 2>/dev/null || true
           echo "ASSET_PATH=${dst}" >> "$GITHUB_ENV"
           ls -lh "$dst"
+
+      - name: Stage macOS app bundle
+        if: matrix.kind == 'macos'
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          asset="dist/tseck-${TAG}-macos-aarch64.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/TSeck.app "$asset"
+          echo "ASSET_PATH=${asset}" >> "$GITHUB_ENV"
+          ls -lh "$asset"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

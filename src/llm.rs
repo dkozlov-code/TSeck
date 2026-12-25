@@ -1,0 +1,427 @@
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use reqwest::blocking::Client;
+use serde_json::{Value, json};
+
+use crate::document::truncate_chars;
+use crate::model::{ConnectorSettings, Direction, LlmProvider};
+
+const MAX_PROMPT_CHARS: usize = 60_000;
+
+/// A transport that sends a system+user prompt and returns raw model output.
+pub trait LlmConnector: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn complete(&self, system: &str, user: &str) -> Result<String, String>;
+}
+
+/// Build the configured connector. `Heuristic` needs no network and returns
+/// `None`; misconfiguration is reported before an analysis starts.
+pub fn build_connector(
+    settings: &ConnectorSettings,
+) -> Result<Option<Box<dyn LlmConnector>>, String> {
+    match settings.provider {
+        LlmProvider::Heuristic => Ok(None),
+        LlmProvider::OpenAi => {
+            let base_url = settings.openai_base_url.trim();
+            let model = settings.openai_model.trim();
+            if base_url.is_empty() {
+                return Err(
+                    "OpenAI API URL не заполнен (укажите, например, https://api.openai.com/v1)"
+                        .into(),
+                );
+            }
+            if model.is_empty() {
+                return Err("модель OpenAI API не указана".into());
+            }
+            let api_key = if settings.openai_api_key.trim().is_empty() {
+                std::env::var("OPENAI_API_KEY").unwrap_or_default()
+            } else {
+                settings.openai_api_key.trim().to_string()
+            };
+            Ok(Some(Box::new(OpenAiConnector {
+                base_url: base_url.trim_end_matches('/').to_string(),
+                model: model.to_string(),
+                api_key,
+                client: Client::builder()
+                    .timeout(Duration::from_secs(180))
+                    .build()
+                    .map_err(|error| format!("HTTP-клиент: {error}"))?,
+            })))
+        }
+        LlmProvider::OpenCode => Ok(Some(Box::new(OpenCodeConnector {
+            program: std::env::var("TSCEK_OPENCODE_BIN").unwrap_or_else(|_| "opencode".to_string()),
+            model: settings.opencode_model.trim().to_string(),
+        }))),
+        LlmProvider::ChatGpt => Ok(Some(Box::new(ChatGptConnector {
+            program: std::env::var("TSCEK_CODEX_BIN").unwrap_or_else(|_| "codex".to_string()),
+            model: settings.chatgpt_model.trim().to_string(),
+        }))),
+    }
+}
+
+/// OpenAI-compatible `/chat/completions` connector. The base URL is
+/// configurable, so it works with OpenAI, corporate gateways and local
+/// servers exposing an OpenAI-compatible API.
+pub struct OpenAiConnector {
+    base_url: String,
+    model: String,
+    api_key: String,
+    client: Client,
+}
+
+impl OpenAiConnector {
+    fn endpoint(&self) -> String {
+        if self.base_url.ends_with("/chat/completions") {
+            self.base_url.clone()
+        } else {
+            format!("{}/chat/completions", self.base_url)
+        }
+    }
+
+    fn send(
+        &self,
+        system: &str,
+        user: &str,
+        json_mode: bool,
+    ) -> Result<reqwest::blocking::Response, String> {
+        let mut body = json!({
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ],
+            "temperature": 0.1
+        });
+        if json_mode {
+            body["response_format"] = json!({"type": "json_object"});
+        }
+        let mut request = self.client.post(self.endpoint()).json(&body);
+        if !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+        request
+            .send()
+            .map_err(|error| format!("HTTP-запрос к {}: {error}", self.endpoint()))
+    }
+}
+
+impl LlmConnector for OpenAiConnector {
+    fn name(&self) -> &'static str {
+        "OpenAI API"
+    }
+
+    fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+        let system = truncate_chars(system, MAX_PROMPT_CHARS / 3);
+        let user = truncate_chars(user, MAX_PROMPT_CHARS);
+        let mut response = self.send(&system, &user, true)?;
+        if response.status().as_u16() == 400 {
+            // Some local OpenAI-compatible servers do not implement
+            // `response_format`; retry once without it.
+            response = self.send(&system, &user, false)?;
+        }
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().unwrap_or_default();
+            return Err(format!(
+                "{}: HTTP {}: {}",
+                self.endpoint(),
+                status.as_u16(),
+                truncate_chars(detail.trim(), 400)
+            ));
+        }
+        let payload: Value = response
+            .json()
+            .map_err(|error| format!("ответ {} не JSON: {error}", self.endpoint()))?;
+        payload
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|content| !content.trim().is_empty())
+            .ok_or_else(|| "в ответе API нет choices[0].message.content".to_string())
+    }
+}
+
+/// Connector that delegates to the local `opencode run` CLI, using the user's
+/// already authenticated opencode providers and models.
+pub struct OpenCodeConnector {
+    program: String,
+    model: String,
+}
+
+impl LlmConnector for OpenCodeConnector {
+    fn name(&self) -> &'static str {
+        "opencode CLI"
+    }
+
+    fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+        let prompt = combine_prompt(system, user);
+        let mut command = Command::new(&self.program);
+        command.arg("run");
+        if !self.model.is_empty() {
+            command.arg("--model").arg(&self.model);
+        }
+        command.arg(&prompt);
+        run_cli(command, &self.program, "opencode run")
+    }
+}
+
+/// Connector that delegates to the local `codex exec` CLI, which signs in with
+/// a ChatGPT subscription account.
+pub struct ChatGptConnector {
+    program: String,
+    model: String,
+}
+
+impl LlmConnector for ChatGptConnector {
+    fn name(&self) -> &'static str {
+        "ChatGPT (codex CLI)"
+    }
+
+    fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+        let prompt = combine_prompt(system, user);
+        let mut command = Command::new(&self.program);
+        command.arg("exec").arg("--skip-git-repo-check");
+        if !self.model.is_empty() {
+            command.arg("--model").arg(&self.model);
+        }
+        command.arg(&prompt);
+        run_cli(command, &self.program, "codex exec")
+    }
+}
+
+fn combine_prompt(system: &str, user: &str) -> String {
+    let combined = format!(
+        "{}\n\n{}",
+        truncate_chars(system, MAX_PROMPT_CHARS / 3),
+        truncate_chars(user, MAX_PROMPT_CHARS)
+    );
+    truncate_chars(&combined, MAX_PROMPT_CHARS)
+}
+
+fn run_cli(mut command: Command, program: &str, label: &str) -> Result<String, String> {
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("NO_COLOR", "1")
+        .output()
+        .map_err(|error| {
+            format!("не удалось запустить `{program}` ({label}): {error}. Установлен ли CLI и доступен ли он в PATH?")
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`{label}` завершился с кодом {:?}: {}",
+            output.status.code(),
+            truncate_chars(stderr.trim(), 500)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`{label}` вернул пустой ответ: {}",
+            truncate_chars(stderr.trim(), 500)
+        ));
+    }
+    Ok(stdout)
+}
+
+/// Extract a JSON object from raw model output (tolerates code fences and
+/// explanatory text around the object).
+pub fn extract_json_object(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    let without_fence = if let Some(start) = trimmed.find("```") {
+        let after = &trimmed[start + 3..];
+        let after = after
+            .strip_prefix("json")
+            .or_else(|| after.strip_prefix("JSON"))
+            .unwrap_or(after);
+        let after = after.trim_start_matches(['\r', '\n']);
+        match after.rfind("```") {
+            Some(end) => &after[..end],
+            None => after,
+        }
+    } else {
+        trimmed
+    };
+    let start = without_fence
+        .find('{')
+        .ok_or_else(|| "в ответе модели нет JSON-объекта".to_string())?;
+    let end = without_fence
+        .rfind('}')
+        .ok_or_else(|| "в ответе модели нет закрывающей скобки JSON".to_string())?;
+    if end <= start {
+        return Err("в ответе модели некорректный JSON".to_string());
+    }
+    let value: Value = serde_json::from_str(&without_fence[start..=end])
+        .map_err(|error| format!("JSON модели не разобран: {error}"))?;
+    if !value.is_object() {
+        return Err("ожидался JSON-объект".to_string());
+    }
+    Ok(value)
+}
+
+/// System prompt for one work direction. The model returns a strict JSON
+/// object with direction hours, per-requirement estimates and findings.
+pub fn direction_system_prompt(direction: Direction) -> String {
+    let role = match direction {
+        Direction::Frontend => "ведущий frontend-архитектор и оценщик IT-проектов",
+        Direction::Backend => "ведущий backend-архитектор и оценщик IT-проектов",
+        Direction::DevOps => "ведущий DevOps/SRE-инженер и оценщик инфраструктурных работ",
+        Direction::Qa => "ведущий QA-лид и специалист по тестированию и приёмке",
+        Direction::Analytics => "ведущий системный и бизнес-аналитик",
+    };
+    format!(
+        "Ты — {role}. Ты оцениваешь техническое задание (ТЗ) только по направлению «{title}».\n\
+         Оценивай реалистичные трудозатраты команды в часах, не занижай сложность интеграций, безопасности, \
+         производительности и приёмки. Учитывай только требования, относящиеся к направлению «{title}»; \
+         если требований направления нет — верни hours: 0.\n\
+         \n\
+         Верни СТРОГО один JSON-объект без Markdown и пояснений вокруг:\n\
+         {{\n\
+           \"hours\": число часов направления (>= 0),\n\
+           \"confidence\": уверенность 0..1,\n\
+           \"rationale\": краткое обоснование на русском (1–3 предложения),\n\
+           \"estimates\": [{{\"block_id\": целое число из входных блоков, \"hours\": число, \"confidence\": 0..1}}],\n\
+           \"mismatches\": [{{\"block_id\": целое число, \"missing\": [\"чего не хватает в профиле команды\"]}}],\n\
+           \"risks\": [{{\"block_ids\": [целые числа], \"title\": \"кратко\", \"detail\": \"что не так и почему это риск\", \"severity\": \"low|medium|high\"}}]\n\
+         }}\n\
+         \n\
+         Требования к ответу:\n\
+         - block_id бери только из переданных блоков;\n\
+         - estimates должны покрывать ключевые требования направления, сумма оценок может отличаться от hours;\n\
+         - mismatches — сопоставление требований с профилем команды: если в профиле нет нужной роли, технологии или опыта;\n\
+         - risks — противоречия между разделами ТЗ, нереалистичные сроки, отсутствие приёмки/безопасности/метрик;\n\
+         - не выдумывай цитаты и факты, которых нет во входных данных;\n\
+         - все строки на русском языке. Ответ должен быть валидным JSON.",
+        title = direction.title()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    #[test]
+    fn extract_json_handles_fences_and_noise() {
+        let value = extract_json_object(
+            "Вот результат:\n```json\n{\"hours\": 12, \"confidence\": 0.8}\n```\nГотово",
+        )
+        .expect("json");
+        assert_eq!(value["hours"], 12);
+        assert!(extract_json_object("без json").is_err());
+    }
+
+    #[test]
+    fn openai_compatible_connector_sends_expected_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_clone = captured.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buffer = [0u8; 8192];
+            let mut request = Vec::new();
+            loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(header_end) = text.find("\r\n\r\n") {
+                    let content_length = text[..header_end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            *captured_clone.lock().unwrap() = String::from_utf8_lossy(&request).to_string();
+            let body =
+                r#"{"choices":[{"message":{"content":"{\"hours\":8,\"confidence\":0.7}"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let connector = OpenAiConnector {
+            base_url: format!("http://{address}/v1"),
+            model: "local-model".to_string(),
+            api_key: "test-key".to_string(),
+            client: Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+        };
+        let answer = connector
+            .complete("system prompt", "user prompt")
+            .expect("completion");
+        assert!(answer.contains("\"hours\":8"));
+        server.join().expect("server thread");
+        let request = captured.lock().unwrap().clone();
+        assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-key")
+        );
+        assert!(request.contains("\"model\":\"local-model\""));
+        assert!(request.contains("response_format"));
+        assert!(request.contains("system prompt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_connectors_run_configured_program_and_extract_json() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tseck-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("fake-cli");
+        let log = dir.join("args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf 'prefix {{\"hours\": 4, \"confidence\": 0.6}} suffix'\n",
+            log.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&program, permissions).unwrap();
+
+        let opencode = OpenCodeConnector {
+            program: program.display().to_string(),
+            model: "provider/model".to_string(),
+        };
+        let output = opencode.complete("sys", "user").unwrap();
+        let parsed = extract_json_object(&output).unwrap();
+        assert_eq!(parsed["hours"], 4);
+        let opencode_log = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(opencode_log.contains("run --model provider/model sys"));
+
+        let codex = ChatGptConnector {
+            program: program.display().to_string(),
+            model: String::new(),
+        };
+        let output = codex.complete("sys", "user").unwrap();
+        assert!(extract_json_object(&output).is_ok());
+        let both = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(both.contains("exec --skip-git-repo-check sys"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

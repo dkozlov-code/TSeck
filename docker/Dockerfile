@@ -17,7 +17,9 @@ FROM rust:${RUST_VERSION}-slim-bookworm AS base
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_INCREMENTAL=0 \
-    CARGO_TERM_COLOR=always
+    CARGO_BUILD_JOBS=2 \
+    CARGO_TERM_COLOR=always \
+    RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -25,6 +27,7 @@ RUN apt-get update \
         ca-certificates \
         pkg-config \
         libfontconfig-dev \
+        libssl-dev \
         libwayland-dev \
         libx11-dev \
         libxcb1-dev \
@@ -32,6 +35,7 @@ RUN apt-get update \
         libxkbcommon-dev \
         libxkbcommon-x11-dev \
         libvulkan1 \
+        lld \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rustfmt clippy
 
@@ -43,6 +47,7 @@ WORKDIR /src
 FROM base AS dev
 
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY assets ./assets
 COPY src ./src
 COPY tests ./tests
 
@@ -78,6 +83,7 @@ ARG TEST_NONCE=0
 ARG TARGETARCH
 
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY assets ./assets
 COPY src ./src
 
 RUN --mount=type=cache,id=tseck-cargo-registry,target=/usr/local/cargo/registry \
@@ -104,6 +110,7 @@ ARG TARGETARCH
 ENV TSCEK_VERSION=${VERSION}
 
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY assets ./assets
 COPY src ./src
 
 RUN --mount=type=cache,id=tseck-cargo-registry,target=/usr/local/cargo/registry \
@@ -141,6 +148,7 @@ RUN apt-get update \
         libegl1 \
         libfontconfig1 \
         libgl1 \
+        libssl3 \
         libvulkan1 \
         libwayland-client0 \
         libx11-6 \
