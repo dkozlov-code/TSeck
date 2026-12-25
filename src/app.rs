@@ -18,6 +18,7 @@ use crate::model::{
     AnalysisReport, Citation, ConnectorSettings, Direction, DocumentInfo, DocumentRecord,
     LlmProvider, MismatchItem, RiskItem, RiskSeverity, TeamMember,
 };
+use crate::rag::{self, RagAnswer};
 use crate::report;
 use crate::theme;
 
@@ -39,15 +40,17 @@ const RADIUS_ROW: f32 = theme::RADIUS_ROW;
 enum Tab {
     Dashboard,
     Documents,
+    Qa,
     Team,
     Report,
     Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
         Tab::Dashboard,
         Tab::Documents,
+        Tab::Qa,
         Tab::Team,
         Tab::Report,
         Tab::Settings,
@@ -57,6 +60,7 @@ impl Tab {
         match self {
             Tab::Dashboard => "tab-dashboard",
             Tab::Documents => "tab-documents",
+            Tab::Qa => "tab-qa",
             Tab::Team => "tab-team",
             Tab::Report => "tab-report",
             Tab::Settings => "tab-settings",
@@ -67,6 +71,7 @@ impl Tab {
         match self {
             Tab::Dashboard => "Дашборд",
             Tab::Documents => "Документы",
+            Tab::Qa => "Вопросы по ТЗ",
             Tab::Team => "Команда",
             Tab::Report => "Отчёт",
             Tab::Settings => "LLM-коннектор",
@@ -80,6 +85,7 @@ enum FieldId {
     NewStack,
     EditRole,
     EditStack,
+    Question,
     OpenAiUrl,
     OpenAiModel,
     OpenAiKey,
@@ -94,6 +100,7 @@ impl FieldId {
             FieldId::NewStack => "field-new-stack",
             FieldId::EditRole => "field-edit-role",
             FieldId::EditStack => "field-edit-stack",
+            FieldId::Question => "field-question",
             FieldId::OpenAiUrl => "field-openai-url",
             FieldId::OpenAiModel => "field-openai-model",
             FieldId::OpenAiKey => "field-openai-key",
@@ -101,6 +108,13 @@ impl FieldId {
             FieldId::ChatGptModel => "field-chatgpt-model",
         }
     }
+}
+
+#[derive(Clone)]
+struct QaEntry {
+    question: String,
+    answer: RagAnswer,
+    document_name: String,
 }
 
 struct TseckApp {
@@ -118,6 +132,8 @@ struct TseckApp {
     editing_member: Option<i64>,
     edit_role: String,
     edit_stack: String,
+    question_input: String,
+    qa_history: Vec<QaEntry>,
     status: Option<String>,
     error: Option<String>,
     busy: bool,
@@ -163,6 +179,8 @@ impl TseckApp {
             editing_member: None,
             edit_role: String::new(),
             edit_stack: String::new(),
+            question_input: String::new(),
+            qa_history: Vec::new(),
             status: Some(format!(
                 "Локальный режим · данные: {}",
                 Store::default_path().display()
@@ -178,6 +196,7 @@ impl TseckApp {
             FieldId::NewStack => &mut self.new_stack,
             FieldId::EditRole => &mut self.edit_role,
             FieldId::EditStack => &mut self.edit_stack,
+            FieldId::Question => &mut self.question_input,
             FieldId::OpenAiUrl => &mut self.settings.openai_base_url,
             FieldId::OpenAiModel => &mut self.settings.openai_model,
             FieldId::OpenAiKey => &mut self.settings.openai_api_key,
@@ -209,6 +228,10 @@ impl TseckApp {
             return;
         }
         if command || modifiers.alt {
+            return;
+        }
+        if key == "enter" && field == FieldId::Question {
+            self.ask_question(cx);
             return;
         }
         if key == "backspace" {
@@ -441,6 +464,62 @@ impl TseckApp {
         cx.notify();
     }
 
+    fn ask_question(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let question = self.question_input.trim().to_string();
+        if question.is_empty() {
+            self.status = Some("Введите вопрос по разобранному ТЗ".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(document) = self.active_document.clone() else {
+            self.error =
+                Some("Сначала загрузите и выберите документ на вкладке «Документы»".into());
+            cx.notify();
+            return;
+        };
+        let settings = self.settings.clone();
+        let document_name = document.name.clone();
+        let name_for_update = document_name.clone();
+        self.busy = true;
+        self.error = None;
+        self.status = Some(format!("Ищу ответ в «{document_name}»…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_spawn(async move { rag::ask(&document, &question, &settings) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                if this
+                    .active_document
+                    .as_ref()
+                    .is_some_and(|doc| doc.name == name_for_update)
+                {
+                    this.question_input.clear();
+                    this.focused_field = Some(FieldId::Question);
+                    this.status = Some(format!("Ответ готов · {}", answer.provider));
+                    this.qa_history.insert(
+                        0,
+                        QaEntry {
+                            question: answer.question.clone(),
+                            answer,
+                            document_name: name_for_update,
+                        },
+                    );
+                } else {
+                    this.status = Some(format!(
+                        "Ответ по «{name_for_update}» готов, но открыт другой документ"
+                    ));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_analysis(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -559,8 +638,8 @@ impl TseckApp {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(52.0))
-            .px_4()
+            .h(px(56.0))
+            .px_5()
             .bg(rgb(PAPER))
             .border_b_1()
             .border_color(rgb(LINE))
@@ -635,10 +714,10 @@ impl TseckApp {
         let mut nav = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .w(px(204.0))
+            .gap_2()
+            .w(px(220.0))
             .h_full()
-            .p_3()
+            .p_4()
             .border_r_1()
             .border_color(rgb(LINE))
             .bg(rgb(theme::BG_DEEP));
@@ -650,6 +729,7 @@ impl TseckApp {
             });
             let count = match tab {
                 Tab::Documents => Some(self.documents.len()),
+                Tab::Qa => Some(self.qa_history.len()),
                 Tab::Team => Some(self.members.len()),
                 _ => None,
             };
@@ -732,8 +812,8 @@ impl TseckApp {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(30.0))
-            .px_4()
+            .h(px(34.0))
+            .px_5()
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(theme::BG_DEEP))
@@ -754,6 +834,7 @@ impl TseckApp {
         match self.tab {
             Tab::Dashboard => self.render_dashboard(cx).into_any_element(),
             Tab::Documents => self.render_documents(cx).into_any_element(),
+            Tab::Qa => self.render_qa(cx).into_any_element(),
             Tab::Team => self.render_team(cx).into_any_element(),
             Tab::Report => self.render_report(cx).into_any_element(),
             Tab::Settings => self.render_settings(cx).into_any_element(),
@@ -867,13 +948,18 @@ impl TseckApp {
                         .min_w(px(0.0))
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .p_4()
+                        .gap_3()
+                        .p_5()
                         .bg(rgb(SURFACE))
                         .border_1()
                         .border_color(rgb(LINE))
-                        .rounded(px(RADIUS_ROW))
-                        .child(div().text_sm().child("Ключевые риски"))
+                        .rounded(px(RADIUS_PANEL))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Ключевые риски"),
+                        )
                         .when(report.risks.is_empty(), |this| {
                             this.child(
                                 div()
@@ -890,13 +976,18 @@ impl TseckApp {
                         .min_w(px(0.0))
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .p_4()
+                        .gap_3()
+                        .p_5()
                         .bg(rgb(SURFACE))
                         .border_1()
                         .border_color(rgb(LINE))
-                        .rounded(px(RADIUS_ROW))
-                        .child(div().text_sm().child("Несоответствия профилю"))
+                        .rounded(px(RADIUS_PANEL))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Несоответствия профилю"),
+                        )
                         .when(report.mismatches.is_empty(), |this| {
                             this.child(
                                 div()
@@ -908,7 +999,7 @@ impl TseckApp {
                         .children(report.mismatches.iter().take(4).map(mismatch_card)),
                 ),
         )
-        .child(div().flex().gap_2().child(ui_button(
+        .child(div().flex().gap_3().child(ui_button(
             "dashboard-to-report",
             "Открыть полный отчёт",
             false,
@@ -935,7 +1026,7 @@ impl TseckApp {
             self.busy,
             cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx)),
         );
-        let mut docs = div().flex().flex_col().gap_1();
+        let mut docs = div().flex().flex_col().gap_2().w_full().min_w(px(0.0));
         if self.documents.is_empty() {
             docs = docs.child(
                 div()
@@ -955,10 +1046,10 @@ impl TseckApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(RADIUS_ROW))
+                    .gap_4()
+                    .px_4()
+                    .py_3()
+                    .rounded(px(RADIUS_PANEL))
                     .border_1()
                     .border_color(rgb(if is_active { ACCENT } else { LINE }))
                     .bg(rgb(if is_active { PAPER } else { WHITE }))
@@ -979,7 +1070,7 @@ impl TseckApp {
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .gap_3()
                             .child(ui_button(
                                 id_key("doc-open", id),
                                 "Открыть",
@@ -1007,8 +1098,8 @@ impl TseckApp {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_4()
-                .p_5()
+                .gap_5()
+                .p_6()
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_dashed()
@@ -1042,12 +1133,12 @@ impl TseckApp {
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p_4()
+                .gap_3()
+                .p_5()
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(LINE))
-                .rounded(px(RADIUS_ROW))
+                .rounded(px(RADIUS_PANEL))
                 .child(
                     div()
                         .flex()
@@ -1056,6 +1147,7 @@ impl TseckApp {
                         .child(
                             div()
                                 .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("Активный документ: {}", document.name)),
                         )
                         .child(ui_button(
@@ -1088,12 +1180,168 @@ impl TseckApp {
         })
     }
 
+    fn render_qa(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = page_column(
+            "Вопросы по ТЗ",
+            "Мини-RAG: BM25-поиск по блокам документа + ответ с цитатами",
+        );
+        let Some(document) = &self.active_document else {
+            return page.child(empty_state(
+                "Нет документа для вопросов",
+                "Загрузите ТЗ на вкладке «Документы» и выберите его — затем задавайте вопросы по тексту.",
+            ));
+        };
+        let ask_button = ui_button(
+            "qa-ask",
+            "Спросить",
+            true,
+            self.busy,
+            cx.listener(|this, _: &ClickEvent, _, cx| this.ask_question(cx)),
+        );
+        let mut history = div().flex().flex_col().gap_4().w_full().min_w(px(0.0));
+        if self.qa_history.is_empty() {
+            history = history.child(qa_hints());
+        }
+        for entry in &self.qa_history {
+            let mut card = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_5()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded(px(RADIUS_PANEL))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .whitespace_normal()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(INK))
+                                .child(format!("Вопрос: {}", entry.question)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::FONT_MONO)
+                                .text_xs()
+                                .text_color(rgb(FAINT))
+                                .child(entry.document_name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(entry.answer.answer.clone()),
+                );
+            for citation in entry.answer.citations.iter().take(4) {
+                card = card.child(citation_line(citation));
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .font_family(theme::FONT_MONO)
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .child(if entry.answer.used_llm {
+                        "LLM + цитаты"
+                    } else {
+                        "локальный поиск"
+                    })
+                    .child("·")
+                    .child(entry.answer.provider.clone()),
+            );
+            if let Some(warning) = &entry.answer.warning {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(RISK_MEDIUM))
+                        .child(warning.clone()),
+                );
+            }
+            history = history.child(card);
+        }
+        page.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .p_5()
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded(px(RADIUS_PANEL))
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child(format!("Документ: {}", document.name)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_4()
+                        .child(ui_field(
+                            cx,
+                            FieldId::Question,
+                            "Вопрос по документу",
+                            &self.question_input,
+                            "Например: какие требования к безопасности и срокам?",
+                            self.focused_field == Some(FieldId::Question),
+                            None,
+                        ))
+                        .child(div().flex_none().child(ask_button)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child("Enter — задать вопрос. Поиск идёт только по блокам выбранного ТЗ, каждый ответ содержит цитаты."),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(FAINT))
+                        .child("История вопросов"),
+                )
+                .child(history),
+        )
+    }
+
     fn render_team(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = page_column(
             "Команда",
             "Профиль хранится в SQLite: должность + описание стека и опыта",
         );
-        let mut list = div().flex().flex_col().gap_2();
+        let mut list = div().flex().flex_col().gap_3().w_full().min_w(px(0.0));
         if self.members.is_empty() {
             list = list.child(empty_state(
                 "Профиль команды пуст",
@@ -1104,18 +1352,20 @@ impl TseckApp {
             let id = member.id;
             let card = if self.editing_member == Some(id) {
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .p_4()
+                    .gap_4()
+                    .p_5()
                     .bg(rgb(SURFACE))
                     .border_1()
                     .border_color(rgb(ACCENT))
-                    .rounded(px(RADIUS_ROW))
+                    .rounded(px(RADIUS_PANEL))
                     .child(
                         div()
                             .flex()
-                            .gap_3()
+                            .gap_4()
                             .child(ui_field(
                                 cx,
                                 FieldId::EditRole,
@@ -1138,7 +1388,7 @@ impl TseckApp {
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .gap_3()
                             .child(ui_button(
                                 "member-save",
                                 "Сохранить",
@@ -1163,8 +1413,8 @@ impl TseckApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_3()
-                    .p_4()
+                    .gap_4()
+                    .p_5()
                     .bg(rgb(SURFACE))
                     .border_1()
                     .border_color(rgb(LINE))
@@ -1187,7 +1437,7 @@ impl TseckApp {
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .gap_3()
                             .child(ui_button(
                                 id_key("member-edit", id),
                                 "Изменить",
@@ -1219,17 +1469,22 @@ impl TseckApp {
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p_4()
+                .gap_4()
+                .p_5()
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(LINE))
-                .rounded(px(RADIUS_ROW))
-                .child(div().text_sm().child("Добавить участника"))
+                .rounded(px(RADIUS_PANEL))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Добавить участника"),
+                )
                 .child(
                     div()
                         .flex()
-                        .gap_3()
+                        .gap_4()
                         .child(ui_field(
                             cx,
                             FieldId::NewRole,
@@ -1264,7 +1519,7 @@ impl TseckApp {
             "LLM-коннектор",
             "OpenAI API URL · opencode CLI · ChatGPT (Codex CLI) · или локальная эвристика",
         );
-        let mut providers = div().flex().flex_wrap().gap_2();
+        let mut providers = div().flex().flex_wrap().gap_3();
         for provider in [
             LlmProvider::Heuristic,
             LlmProvider::OpenAi,
@@ -1283,7 +1538,7 @@ impl TseckApp {
                 }),
             ));
         }
-        let mut body = div().flex().flex_col().gap_3();
+        let mut body = div().flex().flex_col().gap_4();
         match self.settings.provider {
             LlmProvider::Heuristic => {
                 body = body.child(
@@ -1307,7 +1562,7 @@ impl TseckApp {
                     .child(
                         div()
                             .flex()
-                            .gap_3()
+                            .gap_4()
                             .child(ui_field(
                                 cx,
                                 FieldId::OpenAiModel,
@@ -1376,12 +1631,12 @@ impl TseckApp {
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap_4()
                 .p_5()
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(LINE))
-                .rounded(px(RADIUS_ROW))
+                .rounded(px(RADIUS_PANEL))
                 .child(body),
         )
         .child(
@@ -1403,7 +1658,7 @@ impl TseckApp {
                 "Загрузите ТЗ на вкладке «Документы» и нажмите «Запустить анализ».",
             ));
         };
-        let mut directions = div().flex().flex_col().gap_2();
+        let mut directions = div().flex().flex_col().gap_3();
         for item in &report.directions {
             directions =
                 directions.child(
@@ -1443,7 +1698,7 @@ impl TseckApp {
                         ),
                 );
         }
-        let mut risks = div().flex().flex_col().gap_2();
+        let mut risks = div().flex().flex_col().gap_3();
         if report.risks.is_empty() {
             risks = risks.child(
                 div()
@@ -1455,7 +1710,7 @@ impl TseckApp {
         for risk in &report.risks {
             risks = risks.child(risk_card(risk));
         }
-        let mut mismatches = div().flex().flex_col().gap_2();
+        let mut mismatches = div().flex().flex_col().gap_3();
         if report.mismatches.is_empty() {
             mismatches = mismatches.child(
                 div()
@@ -1467,7 +1722,7 @@ impl TseckApp {
         for mismatch in &report.mismatches {
             mismatches = mismatches.child(mismatch_card(mismatch));
         }
-        let mut warnings = div().flex().flex_col().gap_1();
+        let mut warnings = div().flex().flex_col().gap_2();
         if !report.warnings.is_empty() {
             warnings = warnings.child(div().text_sm().child("Предупреждения"));
             for warning in &report.warnings {
@@ -1517,13 +1772,18 @@ impl TseckApp {
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p_4()
+                .gap_4()
+                .p_5()
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(LINE))
-                .rounded(px(RADIUS_ROW))
-                .child(div().text_sm().child("Часы по направлениям"))
+                .rounded(px(RADIUS_PANEL))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Часы по направлениям"),
+                )
                 .child(directions)
                 .child(
                     div()
@@ -1592,6 +1852,8 @@ fn self_after_import(
             document.blocks.len()
         ));
         app.active_document = Some(document.clone());
+        app.qa_history.clear();
+        app.question_input.clear();
         app.analysis = app
             .store
             .latest_analysis_for_document(document.id)
@@ -1703,8 +1965,8 @@ fn kpi_card(label: &'static str, value: &str, hint: &str) -> impl IntoElement {
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap_1()
-        .p_4()
+        .gap_2()
+        .p_5()
         .bg(rgb(SURFACE))
         .border_1()
         .border_color(rgb(LINE))
@@ -1741,8 +2003,8 @@ fn hours_chart(report: &AnalysisReport) -> impl IntoElement {
     let mut chart = div()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_4()
+        .gap_4()
+        .p_5()
         .bg(rgb(SURFACE))
         .border_1()
         .border_color(rgb(LINE))
@@ -1785,7 +2047,7 @@ fn hours_chart(report: &AnalysisReport) -> impl IntoElement {
                                 .h(px(8.0))
                                 .rounded(px(4.0))
                                 .bg(rgb(if hours > 0.0 {
-                                    ACCENT
+                                    theme::direction_color(direction)
                                 } else {
                                     theme::BG_LAYER_03
                                 }))
@@ -1819,8 +2081,8 @@ fn risk_section(title: &'static str, body: impl IntoElement) -> impl IntoElement
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap_2()
-        .p_4()
+        .gap_3()
+        .p_5()
         .bg(rgb(SURFACE))
         .border_1()
         .border_color(rgb(LINE))
@@ -1842,8 +2104,8 @@ fn risk_card(risk: &RiskItem) -> impl IntoElement {
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap_2()
-        .p_3()
+        .gap_3()
+        .p_4()
         .bg(rgb(bg))
         .border_1()
         .border_color(rgb(border))
@@ -1891,8 +2153,8 @@ fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap_2()
-        .p_3()
+        .gap_3()
+        .p_4()
         .bg(rgb(theme::BG_LAYER_02))
         .border_1()
         .border_color(rgb(LINE))
@@ -1943,7 +2205,7 @@ fn citation_line(citation: &Citation) -> impl IntoElement {
     div()
         .flex()
         .items_start()
-        .gap_2()
+        .gap_3()
         .text_xs()
         .child(
             div()
@@ -1960,6 +2222,54 @@ fn citation_line(citation: &Citation) -> impl IntoElement {
                 .text_color(rgb(ACCENT_TEXT))
                 .child(citation.anchor_label()),
         )
+}
+
+fn qa_hints() -> impl IntoElement {
+    let hints = [
+        "Какие требования к безопасности?",
+        "Какой срок реализации первого этапа?",
+        "Что сказано про авторизацию и роли доступа?",
+        "Какие требования к производительности и нагрузке?",
+    ];
+    let mut list = div().flex().flex_col().gap_3();
+    for hint in hints {
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().text_color(rgb(ACCENT_TEXT)).child("→"))
+                .child(div().text_sm().text_color(rgb(MUTED)).child(hint)),
+        );
+    }
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_5()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_dashed()
+        .border_color(rgb(theme::BORDER_STRONG))
+        .rounded(px(RADIUS_PANEL))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Спросите ТЗ на естественном языке"),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(FAINT))
+                .child("Мини-RAG находит релевантные фрагменты (BM25 по стеммированным словам), затем отвечает через выбранный LLM-коннектор или локально цитирует найденные пункты. Отдельный индекс не нужен — поиск строится по блокам документа."),
+        )
+        .child(list)
 }
 
 fn document_date_label(iso: &str) -> &str {
@@ -2001,8 +2311,8 @@ fn ui_field(
             div()
                 .id(field.key())
                 .w_full()
-                .min_h(px(34.0))
-                .px_3()
+                .min_h(px(36.0))
+                .px_4()
                 .py_2()
                 .bg(rgb(WHITE))
                 .border_1()
@@ -2033,8 +2343,8 @@ fn ui_button(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(32.0))
-        .px_3()
+        .h(px(34.0))
+        .px_4()
         .rounded(px(RADIUS_ROW))
         .text_sm()
         .font_weight(FontWeight::MEDIUM);

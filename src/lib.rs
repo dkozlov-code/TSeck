@@ -10,6 +10,7 @@ pub mod db;
 pub mod document;
 pub mod llm;
 pub mod model;
+pub mod rag;
 pub mod report;
 pub mod theme;
 

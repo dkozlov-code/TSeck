@@ -2,9 +2,10 @@ use typst_as_lib::TypstEngine;
 
 use crate::document::truncate_chars;
 use crate::model::{AnalysisReport, Citation, Direction, RiskSeverity};
+use crate::theme;
 
-const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
-const FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
+const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/OpenMono-Regular.ttf");
+const FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/OpenMono-Bold.ttf");
 
 /// Render the audit report to PDF bytes with Typst, fully offline.
 pub fn render_pdf(report: &AnalysisReport) -> Result<Vec<u8>, String> {
@@ -28,25 +29,25 @@ pub fn render_pdf(report: &AnalysisReport) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("Typst PDF: {error:?}"))
 }
 
-/// Build the Typst source for a report. Exposed for tests/debugging.
+/// Build the Typst source for a report. One Dark Pro palette + OpenMono.
 pub fn render_typst(report: &AnalysisReport) -> String {
     let mut out = String::new();
     out.push_str(
-        r##"#set page(paper: "a4", margin: (x: 1.7cm, y: 1.6cm))
-#set text(font: "Noto Sans", size: 9.5pt, lang: "ru", fill: rgb("#1f1d1a"))
-#set par(leading: 0.65em, spacing: 0.9em)
+        r##"#set page(paper: "a4", margin: (x: 1.7cm, y: 1.6cm), fill: rgb("#282c34"))
+#set text(font: "OpenMono", size: 9pt, lang: "ru", fill: rgb("#abb2bf"))
+#set par(leading: 0.72em, spacing: 1em)
 #set heading(numbering: none)
-#let accent = rgb("#2f5d50")
-#let muted = rgb("#6b655b")
-#let hairline = rgb("#d8d1c4")
-#let surface = rgb("#fbf9f4")
-#let paper = rgb("#f4f0e8")
-#let risk-color(sev) = if sev == "high" { rgb("#a33a2a") } else if sev == "medium" { rgb("#b26a1b") } else { muted }
-#let card(title, value, note) = block(width: 100%, fill: surface, stroke: 0.6pt + hairline, radius: 3pt, inset: 8pt)[
+#let accent = rgb("#61afef")
+#let muted = rgb("#5c6370")
+#let hairline = rgb("#3b4048")
+#let surface = rgb("#2c313a")
+#let paper = rgb("#21252b")
+#let bright = rgb("#d7dae0")
+#let card(title, value, note) = block(width: 100%, fill: surface, stroke: 0.7pt + hairline, radius: 5pt, inset: 9pt)[
   #text(size: 7.5pt, fill: muted)[#title] \
+  #v(3pt)
+  #text(size: 17pt, weight: "bold", fill: bright)[#value] \
   #v(2pt)
-  #text(size: 17pt, weight: "bold")[#value] \
-  #v(1pt)
   #text(size: 7.5pt, fill: muted)[#note]
 ]
 #set table(stroke: none)
@@ -54,20 +55,20 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     );
 
     out.push_str(&format!(
-        "#text(size: 7.5pt, fill: accent, weight: \"bold\")[TSeck · АУДИТ ТЕХНИЧЕСКОГО ЗАДАНИЯ]\n\
-         #v(3pt)\n\
-         #text(size: 19pt, weight: \"bold\")[Отчёт о выполнимости ТЗ]\n\
-         #v(2pt)\n\
-         #text(size: 9pt, fill: muted)[{} · сформирован {} · оценщик: {}]\n\
-         #v(8pt)\n",
+        "#text(size: 8pt, fill: accent, weight: \"bold\")[TSeck · АУДИТ ТЕХНИЧЕСКОГО ЗАДАНИЯ]\n\
+         #v(5pt)\n\
+         #text(size: 19pt, weight: \"bold\", fill: bright)[Отчёт о выполнимости ТЗ]\n\
+         #v(4pt)\n\
+         #text(size: 8.5pt, fill: muted)[{} · сформирован {} · оценщик: {}]\n\
+         #v(10pt)\n",
         escape(&report.document_name),
         escape(&human_date(&report.generated_at)),
         escape(&report.provider)
     ));
 
-    // KPI cards
+    // KPI cards.
     out.push_str(&format!(
-        "#grid(columns: (1fr, 1fr, 1fr, 1fr), column-gutter: 7pt,\n\
+        "#grid(columns: (1fr, 1fr, 1fr, 1fr), column-gutter: 9pt,\n\
          card(\"Трудозатраты\", \"{:.1} ч\", \"по {} направлениям\"),\n\
          card(\"Вероятность выполнения\", \"{:.0}%\", \"покрытие × уверенность × риски\"),\n\
          card(\"Уверенность\", \"{:.0}%\", \"покрытие требований {:.0}%\"),\n\
@@ -88,8 +89,8 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     ));
 
     out.push_str(&format!(
-        "#v(8pt)\n#block(fill: paper, radius: 3pt, inset: 9pt, width: 100%)[{}]\n\
-         #text(size: 7.5pt, fill: muted)[Формула: {}]\n",
+        "#v(10pt)\n#block(fill: paper, stroke: 0.7pt + hairline, radius: 5pt, inset: 10pt, width: 100%)[#text(fill: bright)[{}]]\n\
+         #v(3pt)\n#text(size: 7.5pt, fill: muted)[Формула: {}]\n",
         escape(&report.summary),
         escape(&report.probability_formula)
     ));
@@ -101,7 +102,9 @@ pub fn render_typst(report: &AnalysisReport) -> String {
         .map(|item| item.hours)
         .fold(0.0f32, f32::max)
         .max(0.1);
-    out.push_str("#block(width: 100%, stroke: 0.6pt + hairline, radius: 3pt, inset: 9pt)[\n");
+    out.push_str(
+        "#block(width: 100%, fill: surface, stroke: 0.7pt + hairline, radius: 5pt, inset: 10pt)[\n",
+    );
     for direction in Direction::ALL {
         let item = report
             .directions
@@ -122,19 +125,24 @@ pub fn render_typst(report: &AnalysisReport) -> String {
         } else {
             0.0
         };
+        let fill = if hours > 0.0 {
+            format!("rgb(\"#{:06x}\")", theme::direction_color(direction))
+        } else {
+            "hairline".to_string()
+        };
         out.push_str(&format!(
-            "#grid(columns: (3.2cm, 1fr, 1.7cm), column-gutter: 7pt, align: (left + horizon, left + horizon, right + horizon),\n\
-             [#text(weight: \"bold\")[{}] \\ #text(size: 7pt, fill: muted)[{} тр. · {:.0}%]] ,\n\
-             [#box(width: {:.1}%, height: 9pt, fill: {}, radius: 1.5pt)],\n\
-             [#text(weight: \"bold\")[{:.1} ч] \\ #text(size: 7pt, fill: muted)[{}]],\n\
+            "#grid(columns: (3.2cm, 1fr, 1.8cm), column-gutter: 9pt, align: (left + horizon, left + horizon, right + horizon),\n\
+             [#text(weight: \"bold\", fill: bright)[{}] \\ #text(size: 7pt, fill: muted)[{} тр. · {:.0}%]] ,\n\
+             [#box(width: {:.1}%, height: 8pt, fill: {}, radius: 1.5pt)],\n\
+             [#text(weight: \"bold\", fill: bright)[{:.1} ч] \\ #text(size: 7pt, fill: muted)[{:.0}%]],\n\
              )\n\
              #text(size: 7pt, fill: muted)[{}]\n\
-             #v(5pt)\n",
+             #v(7pt)\n",
             escape(direction.title()),
             count,
             confidence * 100.0,
             pct,
-            if hours > 0.0 { "accent" } else { "hairline" },
+            fill,
             hours,
             confidence * 100.0,
             escape(&rationale)
@@ -146,7 +154,7 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     if !report.requirements.is_empty() {
         section_title(&mut out, "Оценка требований");
         out.push_str(
-            "#table(columns: (1.2cm, 2.1cm, 1.15cm, 1.25cm, 1fr), inset: 4pt, stroke: 0.4pt + hairline,\n\
+            "#table(columns: (1.2cm, 2.1cm, 1.15cm, 1.25cm, 1fr), inset: 5pt, stroke: 0.4pt + hairline,\n\
              table.header([#text(size: 7pt, fill: muted)[ID]], [#text(size: 7pt, fill: muted)[Направление]], \
              [#text(size: 7pt, fill: muted)[Часы]], [#text(size: 7pt, fill: muted)[Увер.]], \
              [#text(size: 7pt, fill: muted)[Источник и цитата]]),\n",
@@ -165,7 +173,7 @@ pub fn render_typst(report: &AnalysisReport) -> String {
         out.push_str(")\n");
         if report.requirements.len() > 45 {
             out.push_str(&format!(
-                "#text(size: 7.5pt, fill: muted)[В таблицу включены первые 45 из {} требований; полный список хранится в приложении.]\n",
+                "#v(4pt)\n#text(size: 7.5pt, fill: muted)[В таблицу включены первые 45 из {} требований; полный список хранится в приложении.]\n",
                 report.requirements.len()
             ));
         }
@@ -178,9 +186,9 @@ pub fn render_typst(report: &AnalysisReport) -> String {
         for risk in &report.risks {
             let color = severity_color(risk.severity);
             out.push_str(&format!(
-                "#block(width: 100%, stroke: (left: 2pt + {}), inset: (left: 8pt, y: 4pt), above: 6pt, below: 6pt)[\n\
-                 #text(weight: \"bold\")[{}] #text(size: 7.5pt, fill: {})[· риск {}]\n\
-                 #v(2pt)\n{}\n{}\
+                "#block(width: 100%, fill: surface, stroke: (left: 2pt + {}), radius: 4pt, inset: (left: 10pt, right: 9pt, y: 8pt), above: 8pt, below: 8pt)[\n\
+                 #text(weight: \"bold\", fill: bright)[{}] #text(size: 7.5pt, fill: {})[· риск {}]\n\
+                 #v(3pt)\n{}\n{}\
                  ]\n",
                 color,
                 escape(&risk.title),
@@ -198,15 +206,15 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     } else {
         for mismatch in &report.mismatches {
             out.push_str(&format!(
-                "#block(width: 100%, stroke: 0.5pt + hairline, radius: 2pt, inset: 7pt, above: 5pt, below: 5pt)[\n\
-                 #text(weight: \"bold\")[{}]\n\
-                 #v(2pt)\n{}\n",
+                "#block(width: 100%, fill: surface, stroke: 0.6pt + hairline, radius: 4pt, inset: 9pt, above: 7pt, below: 7pt)[\n\
+                 #text(weight: \"bold\", fill: bright)[{}]\n\
+                 #v(3pt)\n{}\n",
                 escape(&mismatch.title),
                 escape(&mismatch.detail)
             ));
             if !mismatch.missing_skills.is_empty() {
                 out.push_str(&format!(
-                    "#text(size: 8pt)[Не указано в профиле: #text(weight: \"bold\")[{}]]\n",
+                    "#v(2pt)\n#text(size: 8pt)[Не указано в профиле: #text(weight: \"bold\", fill: bright)[{}]]\n",
                     escape(&mismatch.missing_skills.join(", "))
                 ));
             }
@@ -228,7 +236,7 @@ pub fn render_typst(report: &AnalysisReport) -> String {
          экспертизу и служит для раннего выявления рисков.\n",
     );
     if !report.warnings.is_empty() {
-        out.push_str("#v(4pt)\n#text(size: 8pt, fill: muted)[Предупреждения:]\n");
+        out.push_str("#v(5pt)\n#text(size: 8pt, fill: muted)[Предупреждения:]\n");
         for warning in &report.warnings {
             out.push_str(&format!(
                 "#text(size: 8pt, fill: muted)[• {}]\n",
@@ -242,7 +250,8 @@ pub fn render_typst(report: &AnalysisReport) -> String {
 
 fn section_title(out: &mut String, title: &str) {
     out.push_str(&format!(
-        "#v(10pt)\n#text(size: 13pt, weight: \"bold\")[{}]\n#line(length: 100%, stroke: 0.6pt + hairline)\n#v(4pt)\n",
+        "#v(12pt)\n#text(size: 13pt, weight: \"bold\", fill: bright)[{}]\n\
+         #v(3pt)\n#line(length: 100%, stroke: 0.7pt + hairline)\n#v(6pt)\n",
         escape(title)
     ));
 }
@@ -251,7 +260,7 @@ fn citations_markup(citations: &[Citation]) -> String {
     if citations.is_empty() {
         return String::new();
     }
-    let mut out = String::from("#v(3pt)\n");
+    let mut out = String::from("#v(4pt)\n");
     for citation in citations.iter().take(4) {
         out.push_str(&format!(
             "#text(size: 7.5pt, fill: muted)[«{}» — {}]\n",
@@ -264,9 +273,9 @@ fn citations_markup(citations: &[Citation]) -> String {
 
 fn severity_color(severity: RiskSeverity) -> &'static str {
     match severity {
-        RiskSeverity::High => "rgb(\"#a33a2a\")",
-        RiskSeverity::Medium => "rgb(\"#b26a1b\")",
-        RiskSeverity::Low => "muted",
+        RiskSeverity::High => "rgb(\"#e06c75\")",
+        RiskSeverity::Medium => "rgb(\"#e5c07b\")",
+        RiskSeverity::Low => "rgb(\"#98c379\")",
     }
 }
 
@@ -340,7 +349,8 @@ mod tests {
         assert!(source.contains("Риски и противоречия"));
         assert!(source.contains("Несоответствия профилю команды"));
         assert!(source.contains("ТЗ \\[пилот\\] \\#1.txt"));
-        assert!(source.contains("Noto Sans"));
+        assert!(source.contains("OpenMono"));
+        assert!(source.contains("#282c34"));
     }
 
     #[test]
