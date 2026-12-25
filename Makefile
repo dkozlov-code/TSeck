@@ -1,0 +1,34 @@
+SHELL := bash
+.DEFAULT_GOAL := help
+
+# All real work lives in docker/scripts; this file is only the front door.
+#   VERSION=0.0.2   override the version baked into the binary
+#   PLATFORM=...    linux/amd64 (default on x86_64) or linux/arm64
+#   RUST_VERSION=... override the Rust toolchain in the container
+export VERSION
+export PLATFORM
+export RUST_VERSION
+
+.PHONY: help test build run shell ci clean
+
+help: ## Показать доступные команды
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  \033[1m%-8s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@printf '\nПримеры: make run ARGS="--version" | make build PLATFORM=linux/arm64 VERSION=0.0.2\n'
+
+test: ## Форматирование, clippy и тесты в Docker
+	@./docker/scripts/test.sh
+
+build: ## Собрать релизный бинарник в Docker (dist/<платформа>/tseck)
+	@./docker/scripts/build.sh
+
+run: ## Запустить приложение в Docker (ARGS="--version" — без дисплея)
+	@./docker/scripts/run.sh $(ARGS)
+
+shell: ## Открыть shell в dev-контейнере с исходниками проекта
+	@./docker/scripts/shell.sh
+
+ci: test build ## Полная локальная проверка: тесты + сборка
+
+clean: ## Удалить локальные артефакты сборки (dist/)
+	@rm -rf dist
+	@printf 'Removed dist/\n'

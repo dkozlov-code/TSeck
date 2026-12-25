@@ -1,0 +1,20 @@
+# Version control and CI metadata are not part of the build context.
+.git
+.github
+.gitignore
+
+# Local build output and artifacts.
+target
+dist
+release
+*.log
+*.tar.gz
+*.zip
+
+# Local tooling / editor state.
+.idea
+.vscode
+.DS_Store
+
+# Docker files themselves are not needed inside the build context.
+docker
