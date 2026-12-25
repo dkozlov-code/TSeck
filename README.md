@@ -86,7 +86,8 @@ Workflows: [`ci.yml`](.github/workflows/ci.yml) (проверки веток и 
 1. `version` — вычисляет dev-версию `X.Y.Z-dev.<run>.<sha>`.
 2. `test` — `fmt`, `clippy`, тесты в Docker.
 3. `build` — матрица артефактов:
-   - `linux-x86_64`, `linux-aarch64` — в Docker (`make build`), как локально;
+   - `linux-x86_64` — в Docker (`make build`) на `ubuntu-latest`;
+   - `linux-aarch64` — в Docker на нативном ARM64-раннере `ubuntu-24.04-arm` (без QEMU);
    - `macos-aarch64` — нативный раннер `macos-latest`;
    - `windows-x86_64` — нативный раннер `windows-latest`.
 
@@ -112,7 +113,7 @@ Workflows: [`ci.yml`](.github/workflows/ci.yml) (проверки веток и 
 
 ### Почему macOS/Windows собираются не в Docker
 
-Linux-контейнер не содержит Apple Metal SDK и MSVC/Windows SDK, а распространять их внутри образа нельзя. Поэтому Linux-артефакты (включая `linux-aarch64` под QEMU) собираются в Docker на любом хосте и в CI, а macOS/Windows — на нативных раннерах с тем же `Cargo.lock`. Локально на macOS/Windows команды `make test` и `make build` по-прежнему работают в Docker (Linux-таргет).
+Linux-контейнер не содержит Apple Metal SDK и MSVC/Windows SDK, а распространять их внутри образа нельзя. Поэтому Linux-артефакты собираются в Docker (`linux-x86_64` на x64-раннере, `linux-aarch64` на нативном ARM64-раннере, без QEMU), а macOS/Windows — на нативных раннерах с тем же `Cargo.lock`. Локально на macOS/Windows команды `make test` и `make build` по-прежнему работают в Docker (Linux-таргет).
 
 ## Разработка
 
