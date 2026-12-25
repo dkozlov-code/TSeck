@@ -1413,7 +1413,7 @@ impl TseckApp {
             .items_center()
             .justify_between()
             .gap_3()
-            .bg(rgb(t.bg_input))
+            .bg(rgb(t.bg_layer_02))
             .border_1()
             .border_color(rgb(if picker_open {
                 t.text_accent
@@ -1422,6 +1422,7 @@ impl TseckApp {
             }))
             .rounded(px(RADIUS_ROW))
             .cursor_pointer()
+            .hover(move |style| style.border_color(rgb(t.text_accent)))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.dashboard_picker_open = !this.dashboard_picker_open;
                 cx.notify();
@@ -1444,8 +1445,8 @@ impl TseckApp {
                 } else {
                     "icons/chevron-down.svg"
                 },
-                16.0,
-                t.text_muted,
+                18.0,
+                t.text_accent,
             ));
         selector = selector.child(picker);
         if picker_open {
@@ -3659,44 +3660,61 @@ fn cli_model_picker(
         current.to_string()
     };
     let muted = current.trim().is_empty();
-    let mut wrap = div().flex().flex_col().gap_2().w_full().min_w(px(0.0));
+    let mut wrap = div().flex().flex_col().gap_1().w_full().min_w(px(0.0));
+    wrap = wrap.child(
+        div()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(t.text_faint))
+            .whitespace_normal()
+            .child("Модель CLI"),
+    );
     wrap = wrap.child(
         div()
             .id(format!("cli-model-{}", provider.key()))
             .w_full()
-            .min_h(px(36.0))
+            .min_h(px(38.0))
             .px_4()
             .py_2()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
-            .bg(rgb(t.bg_input))
+            .bg(rgb(t.bg_layer_02))
             .border_1()
             .border_color(rgb(if open { t.text_accent } else { t.border_base }))
             .rounded(px(RADIUS_ROW))
             .cursor_pointer()
+            .hover(move |style| style.border_color(rgb(t.text_accent)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.model_menu_open = !this.model_menu_open;
                 cx.notify();
             }))
             .child(
                 div()
+                    .flex_1()
                     .min_w(px(0.0))
-                    .whitespace_normal()
+                    .whitespace_nowrap()
                     .text_sm()
                     .text_color(rgb(if muted { t.text_muted } else { t.text_base }))
                     .child(label),
             )
-            .child(icon(
-                if open {
-                    "icons/chevron-up.svg"
-                } else {
-                    "icons/chevron-down.svg"
-                },
-                16.0,
-                t.text_muted,
-            )),
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(
+                        if open {
+                            "icons/chevron-up.svg"
+                        } else {
+                            "icons/chevron-down.svg"
+                        },
+                        18.0,
+                        t.text_accent,
+                    )),
+            ),
     );
     if open {
         let mut options = div()
@@ -4257,11 +4275,69 @@ fn ui_field(
     let listener = cx.listener(move |this, _: &ClickEvent, window, cx| {
         this.focus_field(field, window, cx);
     });
-    let (shown, shown_color) = if value.is_empty() {
-        (placeholder.to_string(), theme::active().text_faint)
+    let t = theme::active();
+    let is_placeholder = value.is_empty();
+    let mut content = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden();
+    if focused {
+        let caret = div()
+            .flex_none()
+            .w(px(2.0))
+            .h(px(17.0))
+            .rounded(px(1.0))
+            .bg(rgb(t.text_accent))
+            .with_animation(
+                format!("caret-{}", field.key()),
+                Animation::new(Duration::from_millis(1060))
+                    .repeat_synced()
+                    .with_easing(ease_out_quint()),
+                |el, delta| el.opacity(if delta < 0.5 { 1.0 } else { 0.1 }),
+            );
+        if is_placeholder {
+            content = content.child(caret).child(
+                div()
+                    .min_w(px(0.0))
+                    .whitespace_nowrap()
+                    .text_sm()
+                    .text_color(rgb(t.text_muted))
+                    .child(placeholder.to_string()),
+            );
+        } else {
+            content = content
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .whitespace_nowrap()
+                        .text_sm()
+                        .text_color(rgb(t.text_base))
+                        .child(value.to_string()),
+                )
+                .child(caret);
+        }
+    } else if is_placeholder {
+        content = content.child(
+            div()
+                .min_w(px(0.0))
+                .whitespace_nowrap()
+                .text_sm()
+                .text_color(rgb(t.text_faint))
+                .child(placeholder.to_string()),
+        );
     } else {
-        (value.to_string(), theme::active().text_base)
-    };
+        content = content.child(
+            div()
+                .min_w(px(0.0))
+                .whitespace_nowrap()
+                .text_sm()
+                .text_color(rgb(t.text_base))
+                .child(value.to_string()),
+        );
+    }
     let mut wrapper = div()
         .flex()
         .flex_col()
@@ -4272,7 +4348,7 @@ fn ui_field(
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme::active().text_faint))
+                .text_color(rgb(t.text_faint))
                 .whitespace_normal()
                 .child(label),
         )
@@ -4280,21 +4356,21 @@ fn ui_field(
             div()
                 .id(field.key())
                 .w_full()
-                .min_h(px(36.0))
+                .min_h(px(38.0))
                 .px_4()
                 .py_2()
-                .bg(rgb(theme::active().bg_input))
+                .flex()
+                .items_center()
+                .bg(rgb(if focused { t.bg_layer_02 } else { t.bg_input }))
                 .border_1()
                 .border_color(rgb(if focused {
-                    theme::active().text_accent
+                    t.text_accent
                 } else {
-                    theme::active().border_base
+                    t.border_base
                 }))
                 .rounded(px(RADIUS_ROW))
-                .text_sm()
-                .text_color(rgb(shown_color))
-                .cursor_pointer()
-                .child(shown)
+                .cursor_text()
+                .child(content)
                 .on_click(listener),
         );
     if let Some(hint) = hint {
@@ -4304,7 +4380,7 @@ fn ui_field(
                 .min_w(px(0.0))
                 .whitespace_normal()
                 .text_xs()
-                .text_color(rgb(theme::active().text_faint))
+                .text_color(rgb(t.text_faint))
                 .child(hint),
         );
     }
