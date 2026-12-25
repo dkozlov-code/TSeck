@@ -1,0 +1,17 @@
+[package]
+name = "tseck"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "TSeck — локальный аудитор технических заданий"
+publish = false
+
+[dependencies]
+# GPUI is pre-1.0: keep the direct dependencies pinned and upgrade them
+# deliberately (Cargo.lock pins the whole tree).
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+
+[profile.release]
+strip = "symbols"
