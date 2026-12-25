@@ -150,32 +150,52 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     }
     out.push_str("]\n");
 
-    // Requirements table (limited for readability).
+    // Feature list grouped by direction: every model-estimated feature with
+    // approximate hours, confidence and citation anchor.
     if !report.requirements.is_empty() {
-        section_title(&mut out, "Оценка требований");
-        out.push_str(
-            "#table(columns: (1.2cm, 2.1cm, 1.15cm, 1.25cm, 1fr), inset: 5pt, stroke: 0.4pt + hairline,\n\
-             table.header([#text(size: 7pt, fill: muted)[ID]], [#text(size: 7pt, fill: muted)[Направление]], \
-             [#text(size: 7pt, fill: muted)[Часы]], [#text(size: 7pt, fill: muted)[Увер.]], \
-             [#text(size: 7pt, fill: muted)[Источник и цитата]]),\n",
-        );
-        for requirement in report.requirements.iter().take(45) {
+        section_title(&mut out, "Список фич и оценка времени");
+        for direction in Direction::ALL {
+            let items: Vec<&crate::model::RequirementEstimate> = report
+                .requirements
+                .iter()
+                .filter(|item| item.direction == direction)
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            let dir_hours = report
+                .directions
+                .iter()
+                .find(|item| item.direction == direction)
+                .map(|item| item.hours)
+                .unwrap_or(0.0);
             out.push_str(&format!(
-                "[{}], [{}], [{:.1}], [{:.0}%], [#text(size: 7.5pt)[{} \\ #text(size: 7pt, fill: muted)[{}]]],\n",
-                escape(&requirement.id),
-                escape(requirement.direction.title()),
-                requirement.hours,
-                requirement.confidence * 100.0,
-                escape(&truncate_chars(&requirement.text, 150)),
-                escape(&requirement.citation.anchor_label())
+                "#text(size: 10pt, weight: \"bold\", fill: bright)[{} · {:.1} ч]\n#v(2pt)\n",
+                escape(direction.title()),
+                dir_hours
             ));
-        }
-        out.push_str(")\n");
-        if report.requirements.len() > 45 {
-            out.push_str(&format!(
-                "#v(4pt)\n#text(size: 7.5pt, fill: muted)[В таблицу включены первые 45 из {} требований; полный список хранится в приложении.]\n",
-                report.requirements.len()
-            ));
+            out.push_str(
+                "#table(columns: (1fr, 1.5cm, 1.25cm, 3.2cm), inset: 4pt, stroke: 0.35pt + hairline,\n\
+                 table.header([#text(size: 7pt, fill: muted)[Фича]], [#text(size: 7pt, fill: muted)[Часы]], \
+                 [#text(size: 7pt, fill: muted)[Увер.]], [#text(size: 7pt, fill: muted)[Источник]]),\n",
+            );
+            for requirement in items.iter().take(60) {
+                out.push_str(&format!(
+                    "[#text(size: 7.5pt)[{} \\ #text(size: 7pt, fill: muted)[{}]]], [{:.1}], [{:.0}%], [{}],\n",
+                    escape(&truncate_chars(&requirement.text, 180)),
+                    escape(&requirement.id),
+                    requirement.hours,
+                    requirement.confidence * 100.0,
+                    escape(&requirement.citation.anchor_label())
+                ));
+            }
+            out.push_str(")\n#v(6pt)\n");
+            if items.len() > 60 {
+                out.push_str(&format!(
+                    "#text(size: 7pt, fill: muted)[В блок включены первые 60 из {} фич направления.]\n",
+                    items.len()
+                ));
+            }
         }
     }
 
@@ -231,20 +251,11 @@ pub fn render_typst(report: &AnalysisReport) -> String {
         report.coverage, report.confidence, report.risk_score, report.probability
     ));
     out.push_str(
-        "Оценка прозрачна: если модель недоступна, используется расчёт по объёму и ключевым словам, \
-         а причина указывается в предупреждениях. Оценка не заменяет договорную экспертизу и служит \
-         для раннего выявления рисков.\n",
+        "Оценка часов, список фич, риски и несоответствия сформированы выбранной языковой моделью \
+         по тексту ТЗ и профилю команды. Модель обязана вернуть структурированный JSON; при ошибке \
+         модели анализ не сохраняется, резервные оценки не подставляются. Оценка не заменяет \
+         договорную экспертизу и служит для раннего выявления рисков.\n",
     );
-    if !report.warnings.is_empty() {
-        out.push_str("#v(5pt)\n#text(size: 8pt, fill: muted)[Предупреждения:]\n");
-        for warning in &report.warnings {
-            out.push_str(&format!(
-                "#text(size: 8pt, fill: muted)[• {}]\n",
-                escape(warning)
-            ));
-        }
-    }
-
     out
 }
 
@@ -327,12 +338,25 @@ mod tests {
             role: "Backend-разработчик".to_string(),
             stack: "Python, API, PostgreSQL".to_string(),
         }];
-        crate::analysis::analyze_with_connector(
-            &document,
-            &members,
-            &crate::model::ConnectorSettings::default(),
-            None,
-        )
+        struct MockLlm;
+        impl crate::llm::LlmConnector for MockLlm {
+            fn name(&self) -> &'static str {
+                "Mock LLM"
+            }
+            fn complete(&self, _system: &str, user: &str) -> Result<String, String> {
+                let block_id = user
+                    .split("block_id=")
+                    .nth(1)
+                    .and_then(|rest| rest.split(' ').next())
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                Ok(format!(
+                    r#"{{"hours": 12, "confidence": 0.8, "rationale": "Mock оценка", "estimates": [{{"block_id": {block_id}, "hours": 10, "confidence": 0.8}}], "mismatches": [], "risks": [{{"block_ids": [{block_id}], "title": "Mock риск", "detail": "Проверить интеграцию", "severity": "medium"}}]}}"#
+                ))
+            }
+        }
+        crate::analysis::analyze_with_connector(&document, &members, &MockLlm)
+            .expect("mock analysis")
     }
 
     #[test]
@@ -349,6 +373,7 @@ mod tests {
         assert!(source.contains("Часы по направлениям"));
         assert!(source.contains("Риски и противоречия"));
         assert!(source.contains("Несоответствия профилю команды"));
+        assert!(source.contains("Список фич и оценка времени"));
         assert!(source.contains("ТЗ \\[пилот\\] \\#1.txt"));
         assert!(source.contains("OpenMono"));
         assert!(source.contains("#282c34"));

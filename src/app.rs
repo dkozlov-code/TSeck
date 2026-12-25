@@ -2,13 +2,15 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu,
-    MenuItem, OsAction, ParentElement, PathPromptOptions, QuitMode, Render, SharedString,
+    Animation, AnimationExt, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyBinding,
+    KeyDownEvent, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent, OsAction,
+    ParentElement, PathPromptOptions, QuitMode, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, div, px, relative, rgb, size, svg,
+    WindowOptions, actions, div, ease_out_quint, px, relative, rgb, size, svg,
 };
 use gpui_platform::application;
+use std::time::Duration;
 
 use crate::VERSION;
 use crate::analysis;
@@ -44,7 +46,6 @@ actions!(
         ShowDocuments,
         ShowQa,
         ShowTeam,
-        ShowReport,
         ShowSettings,
         CopyField,
         CutField,
@@ -61,17 +62,15 @@ enum Tab {
     Documents,
     Qa,
     Team,
-    Report,
     Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [
+    const ALL: [Tab; 5] = [
         Tab::Dashboard,
         Tab::Documents,
         Tab::Qa,
         Tab::Team,
-        Tab::Report,
         Tab::Settings,
     ];
 
@@ -81,7 +80,6 @@ impl Tab {
             Tab::Documents => "tab-documents",
             Tab::Qa => "tab-qa",
             Tab::Team => "tab-team",
-            Tab::Report => "tab-report",
             Tab::Settings => "tab-settings",
         }
     }
@@ -92,7 +90,6 @@ impl Tab {
             Tab::Documents => "Документы",
             Tab::Qa => "Вопросы по ТЗ",
             Tab::Team => "Команда",
-            Tab::Report => "Отчёт",
             Tab::Settings => "Настройки",
         }
     }
@@ -103,7 +100,6 @@ impl Tab {
             Tab::Documents => "icons/documents.svg",
             Tab::Qa => "icons/qa.svg",
             Tab::Team => "icons/team.svg",
-            Tab::Report => "icons/report.svg",
             Tab::Settings => "icons/settings.svg",
         }
     }
@@ -119,8 +115,6 @@ enum FieldId {
     OpenAiUrl,
     OpenAiModel,
     OpenAiKey,
-    OpenCodeModel,
-    ChatGptModel,
 }
 
 impl FieldId {
@@ -134,8 +128,6 @@ impl FieldId {
             FieldId::OpenAiUrl => "field-openai-url",
             FieldId::OpenAiModel => "field-openai-model",
             FieldId::OpenAiKey => "field-openai-key",
-            FieldId::OpenCodeModel => "field-opencode-model",
-            FieldId::ChatGptModel => "field-chatgpt-model",
         }
     }
 }
@@ -145,6 +137,13 @@ struct QaEntry {
     question: String,
     answer: RagAnswer,
     document_name: String,
+}
+
+#[derive(Clone, Default)]
+struct CliProbeState {
+    provider: Option<LlmProvider>,
+    loading: bool,
+    probe: Option<llm::CliProbe>,
 }
 
 struct TseckApp {
@@ -167,6 +166,13 @@ struct TseckApp {
     theme: theme::Theme,
     llm_ready: bool,
     sidebar_collapsed: bool,
+    selected_direction: Option<Direction>,
+    dashboard_picker_open: bool,
+    document_expanded: bool,
+    document_scroll: ScrollHandle,
+    document_scroll_drag: Option<(f32, usize)>,
+    cli_probe: CliProbeState,
+    model_menu_open: bool,
     undo_stack: Vec<(FieldId, String)>,
     redo_stack: Vec<(FieldId, String)>,
     status: Option<String>,
@@ -199,11 +205,16 @@ impl TseckApp {
         let active_document = documents
             .first()
             .and_then(|info| store.get_document(info.id).ok().flatten());
-        let analysis = store.latest_analysis().unwrap_or_else(|load_error| {
-            error = Some(format!("Не удалось прочитать прошлый отчёт: {load_error}"));
-            None
+        let analysis = active_document.as_ref().and_then(|document| {
+            store
+                .latest_analysis_for_document(document.id)
+                .unwrap_or_else(|load_error| {
+                    error = Some(format!("Не удалось прочитать прошлый отчёт: {load_error}"));
+                    None
+                })
         });
-        Self {
+        let selected_direction = analysis.as_ref().and_then(default_direction);
+        let app = Self {
             store,
             tab: Tab::Dashboard,
             members,
@@ -223,12 +234,21 @@ impl TseckApp {
             theme,
             llm_ready,
             sidebar_collapsed: false,
+            selected_direction,
+            dashboard_picker_open: false,
+            document_expanded: false,
+            document_scroll: ScrollHandle::new(),
+            document_scroll_drag: None,
+            cli_probe: CliProbeState::default(),
+            model_menu_open: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             status: None,
             error,
             busy: false,
-        }
+        };
+        cx.defer_in(window, |app, _, cx| app.ensure_cli_probe(cx));
+        app
     }
 
     fn field_value_mut(&mut self, field: FieldId) -> &mut String {
@@ -241,8 +261,6 @@ impl TseckApp {
             FieldId::OpenAiUrl => &mut self.settings.openai_base_url,
             FieldId::OpenAiModel => &mut self.settings.openai_model,
             FieldId::OpenAiKey => &mut self.settings.openai_api_key,
-            FieldId::OpenCodeModel => &mut self.settings.opencode_model,
-            FieldId::ChatGptModel => &mut self.settings.chatgpt_model,
         }
     }
 
@@ -323,6 +341,56 @@ impl TseckApp {
         cx.notify();
     }
 
+    fn select_provider(&mut self, provider: LlmProvider, cx: &mut Context<Self>) {
+        self.settings.provider = provider;
+        self.error = None;
+        self.model_menu_open = false;
+        if matches!(provider, LlmProvider::OpenCode | LlmProvider::ChatGpt) {
+            self.start_cli_probe(provider, cx);
+        } else {
+            self.cli_probe = CliProbeState::default();
+            cx.notify();
+        }
+    }
+
+    fn start_cli_probe(&mut self, provider: LlmProvider, cx: &mut Context<Self>) {
+        self.cli_probe = CliProbeState {
+            provider: Some(provider),
+            loading: true,
+            probe: None,
+        };
+        self.model_menu_open = false;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let probe = cx
+                .background_spawn(async move { llm::probe_cli(provider) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.settings.provider == provider {
+                    this.cli_probe = CliProbeState {
+                        provider: Some(provider),
+                        loading: false,
+                        probe: Some(probe),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_cli_probe(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.settings.provider,
+            LlmProvider::OpenCode | LlmProvider::ChatGpt
+        ) && self.cli_probe.provider != Some(self.settings.provider)
+            && !self.cli_probe.loading
+        {
+            let provider = self.settings.provider;
+            self.start_cli_probe(provider, cx);
+        }
+    }
+
     fn select_theme(&mut self, id: theme::ThemeId, cx: &mut Context<Self>) {
         self.theme = id.theme();
         match self.store.save_theme(id) {
@@ -347,6 +415,7 @@ impl TseckApp {
                         self.llm_ready = true;
                         self.error = None;
                         self.focused_field = None;
+                        self.model_menu_open = false;
                         self.tab = Tab::Dashboard;
                         self.status = Some(format!("Модель подключена: {}", connector.name()));
                     }
@@ -417,9 +486,7 @@ impl TseckApp {
                             .child(description),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.settings.provider = provider;
-                        this.error = None;
-                        cx.notify();
+                        this.select_provider(provider, cx);
                     })),
             );
         }
@@ -465,7 +532,7 @@ impl TseckApp {
                     ),
             )
             .child(providers)
-            .child(provider_form(cx, &self.settings, self.focused_field));
+            .child(provider_form(cx, &self.settings, self.focused_field, &self.cli_probe, self.model_menu_open));
 
         if let Some(error) = &self.error {
             card = card.child(
@@ -693,6 +760,7 @@ impl TseckApp {
                 Ok(()) => {
                     self.focused_field = None;
                     self.error = None;
+                    self.model_menu_open = false;
                     self.status = Some(format!(
                         "Настройки сохранены: {}",
                         self.settings.provider.title()
@@ -792,6 +860,13 @@ impl TseckApp {
                 self.status = Some(format!("Открыт документ «{}»", document.name));
                 self.active_document = Some(document);
                 self.error = None;
+                self.selected_direction = self.analysis.as_ref().and_then(default_direction);
+                self.dashboard_picker_open = false;
+                self.document_expanded = false;
+                self.document_scroll = ScrollHandle::new();
+                self.document_scroll_drag = None;
+                self.qa_history.clear();
+                self.question_input.clear();
             }
             Ok(None) => self.error = Some("Документ не найден".to_string()),
             Err(error) => self.error = Some(error),
@@ -812,12 +887,24 @@ impl TseckApp {
                 }
                 self.error = None;
                 self.status = Some("Документ и его анализы удалены".to_string());
+                self.selected_direction = None;
+                self.dashboard_picker_open = false;
+                self.document_expanded = false;
+                self.document_scroll = ScrollHandle::new();
+                self.document_scroll_drag = None;
+                self.qa_history.clear();
                 self.reload_documents();
                 if self.active_document.is_none() {
                     self.active_document = self
                         .documents
                         .first()
                         .and_then(|info| self.store.get_document(info.id).ok().flatten());
+                    self.analysis = self.active_document.as_ref().and_then(|document| {
+                        self.store
+                            .latest_analysis_for_document(document.id)
+                            .unwrap_or(None)
+                    });
+                    self.selected_direction = self.analysis.as_ref().and_then(default_direction);
                 }
             }
             Err(error) => self.error = Some(error),
@@ -854,26 +941,35 @@ impl TseckApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                if this
-                    .active_document
-                    .as_ref()
-                    .is_some_and(|doc| doc.name == name_for_update)
-                {
-                    this.question_input.clear();
-                    this.focused_field = Some(FieldId::Question);
-                    this.status = Some(format!("Ответ готов · {}", answer.provider));
-                    this.qa_history.insert(
-                        0,
-                        QaEntry {
-                            question: answer.question.clone(),
-                            answer,
-                            document_name: name_for_update,
-                        },
-                    );
-                } else {
-                    this.status = Some(format!(
-                        "Ответ по «{name_for_update}» готов, но открыт другой документ"
-                    ));
+                match answer {
+                    Ok(answer) => {
+                        if this
+                            .active_document
+                            .as_ref()
+                            .is_some_and(|doc| doc.name == name_for_update)
+                        {
+                            this.question_input.clear();
+                            this.focused_field = Some(FieldId::Question);
+                            this.error = None;
+                            this.status = Some("Ответ готов".to_string());
+                            this.qa_history.insert(
+                                0,
+                                QaEntry {
+                                    question: answer.question.clone(),
+                                    answer,
+                                    document_name: name_for_update,
+                                },
+                            );
+                        } else {
+                            this.status = Some(format!(
+                                "Ответ по «{name_for_update}» готов, но открыт другой документ"
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Не удалось получить ответ: {error}"));
+                        this.status = None;
+                    }
                 }
                 cx.notify();
             });
@@ -903,16 +999,25 @@ impl TseckApp {
         let settings = self.settings.clone();
         let store = self.store.clone();
         cx.spawn(async move |this, cx| {
-            let (report, save_result) = cx
+            let outcome = cx
                 .background_spawn(async move {
-                    let report = analysis::analyze(&document, &members, &settings);
+                    let report = analysis::analyze(&document, &members, &settings)?;
                     let save_result = store.save_analysis(&report);
-                    (report, save_result)
+                    Ok::<_, String>((report, save_result))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                self_after_analysis(this, report, save_result, cx);
+                match outcome {
+                    Ok((report, save_result)) => {
+                        self_after_analysis(this, report, save_result, cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Анализ не выполнен: {error}"));
+                        this.status = None;
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -977,7 +1082,7 @@ impl TseckApp {
                 this.busy = false;
                 match result {
                     Ok(path) => {
-                        this.tab = Tab::Report;
+                        this.tab = Tab::Dashboard;
                         this.error = None;
                         this.status = Some(format!("PDF сохранён: {}", path.display()));
                     }
@@ -1252,187 +1357,990 @@ impl TseckApp {
     }
 
     fn render_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.tab {
+        let content: gpui::AnyElement = match self.tab {
             Tab::Dashboard => self.render_dashboard(cx).into_any_element(),
             Tab::Documents => self.render_documents(cx).into_any_element(),
             Tab::Qa => self.render_qa(cx).into_any_element(),
             Tab::Team => self.render_team(cx).into_any_element(),
-            Tab::Report => self.render_report(cx).into_any_element(),
             Tab::Settings => self.render_settings(cx).into_any_element(),
-        }
+        };
+        div().w_full().min_w(px(0.0)).child(content).with_animation(
+            format!("tab-content-{}", self.tab.key()),
+            Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
+            |element, delta| {
+                element
+                    .opacity(delta)
+                    .relative()
+                    .top(px((1.0 - delta) * 8.0))
+            },
+        )
     }
 
     fn render_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = page_column("Дашборд", "Оценка выполнимости ТЗ силами вашей команды");
+        let page = page_column(
+            "Дашборд",
+            "Выберите документ — полная оценка, графики и список фич на одной странице",
+        );
         let Some(document) = &self.active_document else {
             return page.child(empty_state(
                 "Пока нет документа",
-                "Откройте вкладку «Документы», перетащите файл ТЗ в зону загрузки или выберите его вручную.",
+                "Откройте вкладку «Документы», загрузите файл ТЗ — и он появится здесь для выбора.",
             ));
         };
-        let Some(report) = &self.analysis else {
-            let profile_hint = if self.members.is_empty() {
-                "Профиль команды пуст — оценка будет пессимистичной, добавьте участников на вкладке «Команда»."
+        let t = theme::active();
+        let doc_id = document.id;
+        let report = self
+            .analysis
+            .as_ref()
+            .filter(|report| report.document_id == doc_id);
+
+        let mut selector = div().flex().flex_col().gap_1().flex_1().min_w(px(240.0));
+        selector = selector.child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(t.text_faint))
+                .child("Документ"),
+        );
+        let picker_open = self.dashboard_picker_open;
+        let picker = div()
+            .id("dashboard-document-select")
+            .w_full()
+            .min_h(px(38.0))
+            .px_4()
+            .py_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .bg(rgb(t.bg_input))
+            .border_1()
+            .border_color(rgb(if picker_open {
+                t.text_accent
             } else {
-                "Профиль команды загружен."
+                t.border_base
+            }))
+            .rounded(px(RADIUS_ROW))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.dashboard_picker_open = !this.dashboard_picker_open;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_sm()
+                    .child(format!(
+                        "{}  ·  {}",
+                        document.name,
+                        document.format.to_uppercase()
+                    )),
+            )
+            .child(icon(
+                if picker_open {
+                    "icons/chevron-up.svg"
+                } else {
+                    "icons/chevron-down.svg"
+                },
+                16.0,
+                t.text_muted,
+            ));
+        selector = selector.child(picker);
+        if picker_open {
+            let mut list = div()
+                .id("dashboard-document-list")
+                .w_full()
+                .min_w(px(0.0))
+                .max_h(px(240.0))
+                .overflow_y_scroll()
+                .scrollbar_width(px(6.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .bg(rgb(t.bg_layer_01))
+                .border_1()
+                .border_color(rgb(t.border_strong))
+                .rounded(px(RADIUS_ROW));
+            for info in &self.documents {
+                let id = info.id;
+                let active = id == doc_id;
+                let hover_bg = t.bg_layer_02;
+                let row = div()
+                    .id(format!("dashboard-doc-option-{id}"))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .rounded(px(RADIUS_ROW))
+                    .cursor_pointer()
+                    .bg(rgb(if active { t.bg_layer_02 } else { t.bg_layer_01 }))
+                    .hover(move |style| style.bg(rgb(hover_bg)))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgb(if active { t.text_accent } else { t.text_base }))
+                            .child(format!("{} · {}", info.name, info.format.to_uppercase())),
+                    )
+                    .when(active, |this| {
+                        this.child(icon("icons/check.svg", 14.0, t.text_accent))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_document(id, cx);
+                        this.tab = Tab::Dashboard;
+                        cx.notify();
+                    }));
+                list = list.child(row);
+            }
+            selector = selector.child(list);
+        }
+
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        if self.busy {
+            actions = actions.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(t.warning_fg))
+                    .child("Идёт анализ…"),
+            );
+        }
+        actions = actions.child(ui_button(
+            "dashboard-analyze",
+            if report.is_some() {
+                "Обновить анализ"
+            } else {
+                "Запустить анализ"
+            },
+            true,
+            self.busy,
+            cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
+        ));
+        if report.is_some() {
+            actions = actions.child(ui_button(
+                "report-export-pdf",
+                "Экспортировать PDF…",
+                false,
+                self.busy,
+                cx.listener(|this, _: &ClickEvent, _, cx| this.export_pdf(cx)),
+            ));
+        }
+        let header_row = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .justify_between()
+            .gap_4()
+            .child(selector)
+            .child(actions);
+
+        let mut content = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(header_row);
+
+        if let Some(error) = &self.error {
+            content = content.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .p_3()
+                    .rounded(px(RADIUS_ROW))
+                    .bg(rgb(t.danger_bg()))
+                    .border_1()
+                    .border_color(rgb(t.danger_border()))
+                    .text_xs()
+                    .text_color(rgb(t.danger_fg))
+                    .child(error.clone()),
+            );
+        }
+
+        let Some(report) = report else {
+            let profile_hint = if self.members.is_empty() {
+                "Профиль команды пуст — добавьте участников на вкладке «Команда».".to_string()
+            } else {
+                format!("Профиль команды: {} участн.", self.members.len())
             };
-            return page
+            let card = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_5()
+                .bg(rgb(t.bg_layer_01))
+                .border_1()
+                .border_color(rgb(t.border_base))
+                .rounded(px(RADIUS_PANEL))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Анализ ещё не рассчитан"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(t.text_muted))
+                        .child(format!(
+                            "{} · {} · {}",
+                            document.name,
+                            document.format.to_uppercase(),
+                            profile_hint
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(t.text_faint))
+                        .child(format!(
+                            "Модель: {}. Нажмите «Запустить анализ» — модель оценит фичи, часы по направлениям, риски и несоответствия профилю.",
+                            self.settings.provider.title()
+                        )),
+                );
+            return page.child(content.child(fade_up(format!("dash-empty-{doc_id}"), card)));
+        };
+
+        // ---------------- KPI cards with visual gauges/bars ----------------
+        let total_hours = report.total_hours.max(0.1);
+        let active_dirs = report
+            .directions
+            .iter()
+            .filter(|item| item.hours > 0.0)
+            .count();
+        let mut hours_card = metric_card(&t, "Трудозатраты");
+        hours_card = hours_card.child(
+            div()
+                .text_2xl()
+                .font_family(theme::FONT_MONO)
+                .font_weight(FontWeight::BOLD)
+                .child(format!("{:.1} ч", report.total_hours)),
+        );
+        let mut stacked = div()
+            .w_full()
+            .h(px(8.0))
+            .flex()
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .bg(rgb(t.bg_layer_03));
+        for direction in Direction::ALL {
+            let hours = report
+                .directions
+                .iter()
+                .find(|item| item.direction == direction)
+                .map(|item| item.hours)
+                .unwrap_or(0.0);
+            if hours > 0.0 {
+                let share = (hours / total_hours).clamp(0.0, 1.0);
+                let color = t.direction_color(direction);
+                stacked = stacked.child(div().h(px(8.0)).bg(rgb(color)).with_animation(
+                    format!("hours-seg-{doc_id}-{}", direction.key()),
+                    Animation::new(Duration::from_millis(650)).with_easing(ease_out_quint()),
+                    move |el, delta| el.w(relative(share * delta)),
+                ));
+            }
+        }
+        hours_card =
+            hours_card
+                .child(stacked)
+                .child(div().text_xs().text_color(rgb(t.text_muted)).child(format!(
+                    "{} направл. · {} фич",
+                    active_dirs,
+                    report.requirements.len()
+                )));
+
+        let prob = report.probability.clamp(0.0, 1.0);
+        let prob_color = if prob >= 0.66 {
+            t.success_fg
+        } else if prob >= 0.4 {
+            t.warning_fg
+        } else {
+            t.danger_fg
+        };
+        let prob_hint = if prob >= 0.66 {
+            "высокая вероятность"
+        } else if prob >= 0.4 {
+            "средняя вероятность"
+        } else {
+            "высокий риск"
+        };
+        let prob_card = metric_card(&t, "Вероятность выполнения").child(
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(ring_gauge(
+                    format!("prob-ring-{doc_id}"),
+                    prob,
+                    prob_color,
+                    t.bg_layer_03,
+                    84.0,
+                    format!("{:.0}%", prob * 100.0),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(t.text_base))
+                                .child(prob_hint),
+                        )
+                        .child(
+                            div()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(rgb(t.text_faint))
+                                .child(format!("модель: {}", report.provider)),
+                        ),
+                ),
+        );
+
+        let conf_card = metric_card(&t, "Уверенность и покрытие")
+            .child(
+                div()
+                    .text_2xl()
+                    .font_family(theme::FONT_MONO)
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("{:.0}%", report.confidence * 100.0)),
+            )
+            .child(progress_row(
+                format!("conf-bar-{doc_id}"),
+                "Уверенность",
+                report.confidence,
+                t.text_accent,
+                &t,
+            ))
+            .child(progress_row(
+                format!("cov-bar-{doc_id}"),
+                "Покрытие ТЗ",
+                report.coverage,
+                t.info_fg,
+                &t,
+            ));
+
+        let high = report
+            .risks
+            .iter()
+            .filter(|risk| risk.severity == RiskSeverity::High)
+            .count();
+        let medium = report
+            .risks
+            .iter()
+            .filter(|risk| risk.severity == RiskSeverity::Medium)
+            .count();
+        let low = report
+            .risks
+            .iter()
+            .filter(|risk| risk.severity == RiskSeverity::Low)
+            .count();
+        let risk_card_metric = metric_card(&t, "Риски и несоответствия")
+            .child(
+                div()
+                    .text_2xl()
+                    .font_family(theme::FONT_MONO)
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("{}", report.risks.len() + report.mismatches.len())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(severity_chip("высокие", high, t.danger_fg, &t))
+                    .child(severity_chip("средние", medium, t.warning_fg, &t))
+                    .child(severity_chip("низкие", low, t.text_muted, &t))
+                    .child(severity_chip(
+                        "профиль",
+                        report.mismatches.len(),
+                        t.info_fg,
+                        &t,
+                    )),
+            );
+
+        let metrics = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .gap_4()
+            .child(fade_up(format!("metric-hours-{doc_id}"), hours_card))
+            .child(fade_up(format!("metric-prob-{doc_id}"), prob_card))
+            .child(fade_up(format!("metric-conf-{doc_id}"), conf_card))
+            .child(fade_up(format!("metric-risk-{doc_id}"), risk_card_metric));
+
+        // ---------------- Hours chart (clickable directions) + distribution ----------------
+        let max_hours = report
+            .directions
+            .iter()
+            .map(|item| item.hours)
+            .fold(0.0f32, f32::max)
+            .max(0.1);
+        let mut hours_chart = div()
+            .flex_1()
+            .min_w(px(360.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .rounded(px(RADIUS_PANEL))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Часы по направлениям"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(t.text_faint))
+                            .child("нажмите на направление"),
+                    ),
+            );
+        for direction in Direction::ALL {
+            let item = report
+                .directions
+                .iter()
+                .find(|item| item.direction == direction);
+            let (hours, confidence, count, rationale) = item
+                .map(|item| {
+                    (
+                        item.hours,
+                        item.confidence,
+                        item.requirement_count,
+                        item.rationale.clone(),
+                    )
+                })
+                .unwrap_or((0.0, 0.0, 0, "Нет требований".to_string()));
+            let selected = self.selected_direction == Some(direction);
+            let color = t.direction_color(direction);
+            let pct = if hours > 0.0 {
+                (hours / max_hours).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let hover_bg = t.bg_layer_02;
+            let row = div()
+                .id(format!("direction-row-{doc_id}-{}", direction.key()))
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(RADIUS_ROW))
+                .border_1()
+                .border_color(rgb(if selected {
+                    t.text_accent
+                } else {
+                    t.bg_layer_01
+                }))
+                .bg(rgb(if selected {
+                    t.bg_layer_02
+                } else {
+                    t.bg_layer_01
+                }))
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(hover_bg)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.selected_direction = Some(direction);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().size(px(8.0)).rounded(px(4.0)).bg(rgb(color)))
+                        .child(
+                            div()
+                                .w(px(84.0))
+                                .text_xs()
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(direction.title()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(t.bg_layer_03))
+                                .child(
+                                    div()
+                                        .h(px(8.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(color))
+                                        .with_animation(
+                                            format!("dir-bar-{doc_id}-{}", direction.key()),
+                                            Animation::new(Duration::from_millis(650))
+                                                .with_easing(ease_out_quint()),
+                                            move |el, delta| el.w(relative(pct * delta)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .text_sm()
+                                .text_color(rgb(t.text_base))
+                                .font_family(theme::FONT_MONO)
+                                .child(format!("{hours:.1} ч")),
+                        )
+                        .child(icon(
+                            if selected {
+                                "icons/chevron-up.svg"
+                            } else {
+                                "icons/chevron-down.svg"
+                            },
+                            14.0,
+                            t.text_muted,
+                        )),
+                )
+                .child(
+                    div()
+                        .pl(px(20.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(t.text_faint))
+                        .child(format!(
+                            "{count} фич · уверенность {:.0}% · {rationale}",
+                            confidence * 100.0
+                        )),
+                );
+            hours_chart = hours_chart.child(row);
+        }
+
+        if let Some(selected) = self.selected_direction {
+            let items: Vec<&crate::model::RequirementEstimate> = report
+                .requirements
+                .iter()
+                .filter(|item| item.direction == selected)
+                .collect();
+            let dir_hours = report
+                .directions
+                .iter()
+                .find(|item| item.direction == selected)
+                .map(|item| item.hours)
+                .unwrap_or(0.0);
+            let mut panel = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded(px(RADIUS_PANEL))
+                .bg(rgb(t.bg_layer_02))
+                .border_1()
+                .border_color(rgb(t.border_base))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_4()
-                        .p_5()
-                        .bg(rgb(theme::active().bg_layer_01))
-                        .border_1()
-                        .border_color(rgb(theme::active().border_base))
-                        .rounded(px(RADIUS_ROW))
+                        .gap_2()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(220.0))
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Список фич · {}", selected.title())),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::FONT_MONO)
+                                .text_xs()
+                                .text_color(rgb(t.text_muted))
+                                .child(format!("{} фич · ~{:.1} ч", items.len(), dir_hours)),
+                        ),
+                );
+            if items.is_empty() {
+                panel = panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(t.text_muted))
+                        .child("Модель не выделила отдельные фичи для этого направления."),
+                );
+            } else {
+                for (index, requirement) in items.iter().enumerate() {
+                    let card = div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(RADIUS_ROW))
+                        .bg(rgb(t.bg_layer_01))
+                        .border_1()
+                        .border_color(rgb(t.border_base))
+                        .child(
+                            div()
                                 .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(format!("Документ: {}", document.name)))
+                                .items_start()
+                                .justify_between()
+                                .gap_3()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .whitespace_normal()
                                         .text_sm()
-                                        .text_color(rgb(theme::active().text_muted))
-                                        .child(format!(
-                                            "{} · {}",
-                                            document.format.to_uppercase(),
-                                            profile_hint
-                                        )),
+                                        .child(requirement.text.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(4.0))
+                                        .bg(rgb(t.bg_layer_03))
+                                        .font_family(theme::FONT_MONO)
+                                        .text_xs()
+                                        .text_color(rgb(t.text_accent))
+                                        .child(format!("~{:.1} ч", requirement.hours)),
                                 ),
                         )
                         .child(
-                            div().flex().gap_2().child(ui_button(
-                                "dashboard-analyze",
-                                "Запустить анализ",
-                                true,
-                                self.busy,
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
-                            )),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(theme::active().text_muted))
-                        .child(format!(
-                            "Коннектор: {}. Документ уже разобран; анализ рассчитает часы по направлениям, риски и несоответствия профилю.",
-                            self.settings.provider.title()
-                        )),
-                );
-        };
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .font_family(theme::FONT_MONO)
+                                        .text_xs()
+                                        .text_color(rgb(t.text_faint))
+                                        .child(format!(
+                                            "{} · уверенность {:.0}%",
+                                            requirement.id,
+                                            requirement.confidence * 100.0
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .text_color(rgb(t.text_faint))
+                                        .child(format!(
+                                            "«{}» — {}",
+                                            crate::document::truncate_chars(
+                                                &requirement.citation.quote,
+                                                140
+                                            ),
+                                            requirement.citation.anchor_label()
+                                        )),
+                                ),
+                        );
+                    panel = panel.child(fade_up(
+                        format!("feature-{doc_id}-{}-{index}", selected.key()),
+                        card,
+                    ));
+                }
+            }
+            hours_chart = hours_chart.child(fade_up(
+                format!("feature-panel-{doc_id}-{}", selected.key()),
+                panel,
+            ));
+        } else {
+            hours_chart = hours_chart.child(div().text_xs().text_color(rgb(t.text_faint)).child(
+                "Нажмите на направление выше, чтобы раскрыть список фич с оценкой времени.",
+            ));
+        }
 
-        let top_risks = report.risks.iter().take(4);
-        page.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_4()
-                .child(kpi_card(
-                    "Трудозатраты",
-                    &format!("{:.1} ч", report.total_hours),
-                    "сумма по направлениям",
-                ))
-                .child(kpi_card(
-                    "Вероятность выполнения",
-                    &format!("{:.0}%", report.probability * 100.0),
-                    &report.provider,
-                ))
-                .child(kpi_card(
-                    "Уверенность",
-                    &format!("{:.0}%", report.confidence * 100.0),
-                    &format!("покрытие {:.0}%", report.coverage * 100.0),
-                ))
-                .child(kpi_card(
-                    "Риски и несоответствия",
-                    &format!("{}", report.risks.len() + report.mismatches.len()),
-                    &format!(
-                        "{} риск. · {} несоответ.",
-                        report.risks.len(),
-                        report.mismatches.len()
+        let mut dist_card = div()
+            .flex_1()
+            .min_w(px(240.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .rounded(px(RADIUS_PANEL))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Распределение часов"),
+            );
+        let mut dist_bar = div()
+            .w_full()
+            .h(px(18.0))
+            .flex()
+            .rounded(px(9.0))
+            .overflow_hidden()
+            .bg(rgb(t.bg_layer_02));
+        for direction in Direction::ALL {
+            let hours = report
+                .directions
+                .iter()
+                .find(|item| item.direction == direction)
+                .map(|item| item.hours)
+                .unwrap_or(0.0);
+            if hours > 0.0 {
+                let share = (hours / total_hours).clamp(0.0, 1.0);
+                let color = t.direction_color(direction);
+                dist_bar = dist_bar.child(div().h(px(18.0)).bg(rgb(color)).with_animation(
+                    format!("dist-seg-{doc_id}-{}", direction.key()),
+                    Animation::new(Duration::from_millis(700)).with_easing(ease_out_quint()),
+                    move |el, delta| el.w(relative(share * delta)),
+                ));
+            }
+        }
+        dist_card = dist_card.child(dist_bar);
+        for direction in Direction::ALL {
+            let hours = report
+                .directions
+                .iter()
+                .find(|item| item.direction == direction)
+                .map(|item| item.hours)
+                .unwrap_or(0.0);
+            if hours <= 0.0 {
+                continue;
+            }
+            let color = t.direction_color(direction);
+            let share = hours / total_hours;
+            dist_card = dist_card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(8.0)).rounded(px(4.0)).bg(rgb(color)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .child(direction.title()),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::FONT_MONO)
+                            .text_xs()
+                            .text_color(rgb(t.text_muted))
+                            .child(format!("{:.0}%", share * 100.0)),
+                    )
+                    .child(
+                        div()
+                            .w(px(58.0))
+                            .text_right()
+                            .font_family(theme::FONT_MONO)
+                            .text_xs()
+                            .text_color(rgb(t.text_base))
+                            .child(format!("{hours:.1} ч")),
                     ),
-                )),
+            );
+        }
+        dist_card = dist_card.child(div().text_xs().text_color(rgb(t.text_faint)).child(format!(
+            "Всего {:.1} ч · {} направлений",
+            report.total_hours, active_dirs
+        )));
+
+        let charts = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap_4()
+            .child(fade_up(format!("hours-chart-{doc_id}"), hours_chart))
+            .child(fade_up(format!("dist-card-{doc_id}"), dist_card));
+
+        // ---------------- Risks, mismatches, methodology ----------------
+        let mut risks_card = div()
+            .flex_1()
+            .min_w(px(300.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .rounded(px(RADIUS_PANEL))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Риски и противоречия"),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::FONT_MONO)
+                            .text_xs()
+                            .text_color(rgb(t.text_muted))
+                            .child(report.risks.len().to_string()),
+                    ),
+            );
+        if report.risks.is_empty() {
+            risks_card = risks_card.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(t.text_muted))
+                    .child("Явных рисков и противоречий модель не нашла"),
+            );
+        } else {
+            for risk in &report.risks {
+                risks_card = risks_card.child(risk_card(risk));
+            }
+        }
+
+        let mut mismatches_card = div()
+            .flex_1()
+            .min_w(px(300.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .rounded(px(RADIUS_PANEL))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Несоответствия профилю команды"),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::FONT_MONO)
+                            .text_xs()
+                            .text_color(rgb(t.text_muted))
+                            .child(report.mismatches.len().to_string()),
+                    ),
+            );
+        if report.mismatches.is_empty() {
+            mismatches_card = mismatches_card.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(t.text_muted))
+                    .child("Профиль команды покрывает найденные требования"),
+            );
+        } else {
+            for mismatch in &report.mismatches {
+                mismatches_card = mismatches_card.child(mismatch_card(mismatch));
+            }
+        }
+
+        let meta = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .rounded(px(RADIUS_PANEL))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Методика и вероятность"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_sm()
+                    .text_color(rgb(t.text_muted))
+                    .child(report.summary.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .p_3()
+                    .rounded(px(RADIUS_ROW))
+                    .bg(rgb(t.bg_layer_02))
+                    .font_family(theme::FONT_MONO)
+                    .text_xs()
+                    .text_color(rgb(t.text_faint))
+                    .child(report.probability_formula.clone()),
+            )
+            .child(div().text_xs().text_color(rgb(t.text_faint)).child(format!(
+                        "{} · {}",
+                        report.provider,
+                        report
+                            .generated_at
+                            .get(..19)
+                            .unwrap_or(&report.generated_at)
+                    )));
+
+        let details = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap_4()
+            .child(fade_up(format!("risks-card-{doc_id}"), risks_card))
+            .child(fade_up(
+                format!("mismatches-card-{doc_id}"),
+                mismatches_card,
+            ));
+        let meta = fade_up(format!("meta-card-{doc_id}"), meta);
+
+        page.child(
+            content
+                .child(fade_up(format!("metrics-{doc_id}"), metrics))
+                .child(fade_up(format!("charts-{doc_id}"), charts))
+                .child(details)
+                .child(meta),
         )
-        .child(hours_chart(report))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_4()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(220.0))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .p_5()
-                        .bg(rgb(theme::active().bg_layer_01))
-                        .border_1()
-                        .border_color(rgb(theme::active().border_base))
-                        .rounded(px(RADIUS_PANEL))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Ключевые риски"),
-                        )
-                        .when(report.risks.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(theme::active().text_muted))
-                                    .child("Явных рисков не найдено"),
-                            )
-                        })
-                        .children(top_risks.map(risk_card)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(220.0))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .p_5()
-                        .bg(rgb(theme::active().bg_layer_01))
-                        .border_1()
-                        .border_color(rgb(theme::active().border_base))
-                        .rounded(px(RADIUS_PANEL))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Несоответствия профилю"),
-                        )
-                        .when(report.mismatches.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(theme::active().text_muted))
-                                    .child("Профиль покрывает требования"),
-                            )
-                        })
-                        .children(report.mismatches.iter().take(4).map(mismatch_card)),
-                ),
-        )
-        .child(div().flex().gap_3().child(ui_button(
-            "dashboard-to-report",
-            "Открыть полный отчёт",
-            false,
-            false,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.tab = Tab::Report;
-                cx.notify();
-            }),
-        )))
     }
 
     fn render_documents(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1634,31 +2542,232 @@ impl TseckApp {
                             )),
                         ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::active().text_muted))
-                        .child("Текст документа"),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .p_3()
-                        .bg(rgb(theme::active().bg_input))
-                        .rounded(px(RADIUS_ROW))
-                        .border_1()
-                        .border_color(rgb(theme::active().border_base))
-                        .whitespace_normal()
-                        .text_xs()
-                        .child(document::truncate_chars(document.markdown.trim(), 1400)),
-                )
+                .child(self.render_document_preview(document, cx))
         } else {
             empty_state(
                 "Документ не выбран",
                 "Загрузите ТЗ или выберите его из списка выше.",
             )
         })
+    }
+
+    fn render_document_preview(
+        &self,
+        document: &DocumentRecord,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = theme::active();
+        let mut wrap = div().w_full().min_w(px(0.0)).flex().flex_col().gap_3();
+        let mut header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .min_w(px(0.0));
+        header = header.child(div().text_xs().text_color(rgb(t.text_muted)).child(format!(
+                    "Текст документа · {} строк",
+                    document.markdown.lines().filter(|line| !line.trim().is_empty()).count()
+                )));
+        let expanded = self.document_expanded;
+        let toggle = ui_button(
+            "doc-toggle-preview",
+            if expanded {
+                "Свернуть"
+            } else {
+                "Развернуть"
+            },
+            false,
+            false,
+            cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.document_expanded = !this.document_expanded;
+                this.document_scroll = ScrollHandle::new();
+                this.document_scroll_drag = None;
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+                cx.notify();
+            }),
+        );
+        wrap = wrap.child(header.child(div().flex_none().child(toggle)));
+        if !expanded {
+            return wrap;
+        }
+
+        let mut lines: Vec<&str> = document
+            .markdown
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() {
+            lines.push("Документ пуст");
+        }
+        let line_count = lines.len().max(1);
+        let viewer_height = 420.0f32;
+        let track_height = viewer_height - 16.0;
+        let max_offset = f32::from(self.document_scroll.max_offset().y);
+        let offset = (-f32::from(self.document_scroll.offset().y)).max(0.0);
+        let ratio = if max_offset > 1.0 {
+            (offset / max_offset).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_height = if max_offset > 1.0 {
+            (track_height * track_height / (track_height + max_offset)).clamp(36.0, track_height)
+        } else {
+            track_height
+        };
+        let thumb_top = ratio * (track_height - thumb_height);
+        let thumb_color = t.border_strong;
+        let scroll_drag = self.document_scroll_drag;
+
+        let mut scroll_area = div()
+            .id("doc-preview-scroll")
+            .w_full()
+            .min_w(px(0.0))
+            .h(px(viewer_height))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .pr(px(22.0))
+            .overflow_y_scroll()
+            .scrollbar_width(px(0.0))
+            .track_scroll(&self.document_scroll)
+            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()));
+        for line in &lines {
+            let element = if let Some(heading) = line.strip_prefix("### ") {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.text_base))
+                    .child(heading.to_string())
+            } else if let Some(heading) = line.strip_prefix("## ") {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.text_accent))
+                    .child(heading.to_string())
+            } else if let Some(heading) = line.strip_prefix("# ") {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(t.text_accent))
+                    .child(heading.to_string())
+            } else if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ") {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .pl(px(6.0))
+                    .child(div().text_xs().text_color(rgb(t.text_faint)).child("•"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgb(t.text_base))
+                            .child(
+                                line.trim_start_matches(['-', '*', '•', ' '])
+                                    .trim()
+                                    .to_string(),
+                            ),
+                    )
+            } else {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(t.text_base))
+                    .child(line.to_string())
+            };
+            scroll_area = scroll_area.child(element);
+        }
+
+        let track = div()
+            .id("doc-preview-scrollbar")
+            .absolute()
+            .top(px(8.0))
+            .right(px(2.0))
+            .w(px(10.0))
+            .h(px(track_height - 16.0))
+            .rounded(px(5.0))
+            .bg(rgb(t.bg_layer_02))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.document_scroll_drag =
+                        Some((f32::from(event.position.y), this.document_scroll.top_item()));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if let Some((start_y, start_item)) = this.document_scroll_drag {
+                    let delta = (f32::from(event.position.y) - start_y) / track_height;
+                    let target = (start_item as f32 + delta * line_count as f32)
+                        .round()
+                        .clamp(0.0, line_count.saturating_sub(1) as f32)
+                        as usize;
+                    this.document_scroll.scroll_to_top_of_item(target);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.document_scroll_drag = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.document_scroll_drag = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(1.0))
+                    .top(px(thumb_top))
+                    .w(px(8.0))
+                    .h(px(thumb_height))
+                    .rounded(px(4.0))
+                    .bg(rgb(if scroll_drag.is_some() {
+                        t.text_accent
+                    } else {
+                        thumb_color
+                    })),
+            );
+
+        wrap.child(
+            div()
+                .relative()
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(viewer_height))
+                .rounded(px(RADIUS_ROW))
+                .border_1()
+                .border_color(rgb(t.border_base))
+                .bg(rgb(t.bg_input))
+                .overflow_hidden()
+                .child(scroll_area)
+                .child(track),
+        )
     }
 
     fn render_qa(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1746,17 +2855,6 @@ impl TseckApp {
                         "Ответ по тексту ТЗ"
                     }),
             );
-            if let Some(warning) = &entry.answer.warning {
-                card = card.child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .whitespace_normal()
-                        .text_xs()
-                        .text_color(rgb(theme::active().warning_fg))
-                        .child(warning.clone()),
-                );
-            }
             history = history.child(card);
         }
         page.child(
@@ -2117,13 +3215,16 @@ impl TseckApp {
                 provider.title(),
                 selected,
                 self.busy,
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.settings.provider = provider;
-                    cx.notify();
-                }),
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.select_provider(provider, cx)),
             ));
         }
-        let mut body = provider_form(cx, &self.settings, self.focused_field);
+        let mut body = provider_form(
+            cx,
+            &self.settings,
+            self.focused_field,
+            &self.cli_probe,
+            self.model_menu_open,
+        );
         body = body.child(div().flex().items_center().gap_3().child(ui_button(
             "settings-save",
             "Сохранить настройки",
@@ -2152,170 +3253,6 @@ impl TseckApp {
                     .text_color(rgb(theme::active().text_muted))
                     .child("Секреты не отправляются в отчёт и не покидают устройство, кроме прямого запроса к выбранному вами API. Для opencode/ChatGPT запросы идут через локальные CLI."),
             )
-    }
-
-    fn render_report(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = page_column("Отчёт", "Полная оценка с цитатами и экспортом в PDF");
-        let Some(report) = &self.analysis else {
-            return page.child(empty_state(
-                "Отчёт ещё не рассчитан",
-                "Загрузите ТЗ на вкладке «Документы» и нажмите «Запустить анализ».",
-            ));
-        };
-        let mut directions = div().flex().flex_col().gap_3();
-        for item in &report.directions {
-            directions = directions.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().w(px(88.0)).text_sm().child(item.direction.title()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(8.0))
-                            .bg(rgb(theme::active().bg_layer_02))
-                            .rounded(px(4.0))
-                            .child(
-                                div()
-                                    .h(px(8.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(theme::active().accent))
-                                    .w(relative(
-                                        (item.hours / report.total_hours.max(0.1)).clamp(0.0, 1.0),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(64.0))
-                            .text_sm()
-                            .child(format!("{:.1} ч", item.hours)),
-                    )
-                    .child(
-                        div()
-                            .w(px(100.0))
-                            .text_xs()
-                            .text_color(rgb(theme::active().text_muted))
-                            .child(format!(
-                                "{:.0}% · {} тр.",
-                                item.confidence * 100.0,
-                                item.requirement_count
-                            )),
-                    ),
-            );
-        }
-        let mut risks = div().flex().flex_col().gap_3();
-        if report.risks.is_empty() {
-            risks = risks.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(theme::active().text_muted))
-                    .child("Риски не обнаружены"),
-            );
-        }
-        for risk in &report.risks {
-            risks = risks.child(risk_card(risk));
-        }
-        let mut mismatches = div().flex().flex_col().gap_3();
-        if report.mismatches.is_empty() {
-            mismatches = mismatches.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(theme::active().text_muted))
-                    .child("Несоответствий профилю нет"),
-            );
-        }
-        for mismatch in &report.mismatches {
-            mismatches = mismatches.child(mismatch_card(mismatch));
-        }
-        let mut warnings = div().flex().flex_col().gap_2();
-        if !report.warnings.is_empty() {
-            warnings = warnings.child(div().text_sm().child("Предупреждения"));
-            for warning in &report.warnings {
-                warnings = warnings.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::active().warning_fg))
-                        .child(warning.clone()),
-                );
-            }
-        }
-
-        page.child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(220.0))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .whitespace_normal()
-                                .child(report.document_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::active().text_muted))
-                                .child(format!(
-                                    "{} · {} · {}",
-                                    report.provider,
-                                    report
-                                        .generated_at
-                                        .get(..19)
-                                        .unwrap_or(&report.generated_at),
-                                    document_date_label(&report.generated_at)
-                                )),
-                        )
-                        .child(div().text_sm().child(report.summary.clone())),
-                )
-                .child(ui_button(
-                    "report-export-pdf",
-                    "Экспортировать PDF…",
-                    true,
-                    self.busy,
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.export_pdf(cx)),
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .p_5()
-                .bg(rgb(theme::active().bg_layer_01))
-                .border_1()
-                .border_color(rgb(theme::active().border_base))
-                .rounded(px(RADIUS_PANEL))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Часы по направлениям"),
-                )
-                .child(directions)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::active().text_muted))
-                        .child(report.probability_formula.clone()),
-                ),
-        )
-        .child(risk_section("Риски и противоречия", risks))
-        .child(risk_section("Несоответствия профилю команды", mismatches))
-        .child(div().flex().flex_col().gap_1().child(warnings))
     }
 }
 
@@ -2359,10 +3296,6 @@ impl Render for TseckApp {
                 this.tab = Tab::Team;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ShowReport, _, cx| {
-                this.tab = Tab::Report;
-                cx.notify();
-            }))
             .on_action(cx.listener(|this, _: &ShowSettings, _, cx| {
                 this.tab = Tab::Settings;
                 cx.notify();
@@ -2402,6 +3335,19 @@ impl Focusable for TseckApp {
     }
 }
 
+fn default_direction(report: &AnalysisReport) -> Option<Direction> {
+    report
+        .directions
+        .iter()
+        .filter(|item| item.hours > 0.0)
+        .max_by(|a, b| {
+            a.hours
+                .partial_cmp(&b.hours)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|item| item.direction)
+}
+
 fn self_after_import(
     app: &mut TseckApp,
     saved: Option<DocumentRecord>,
@@ -2414,10 +3360,15 @@ fn self_after_import(
         app.active_document = Some(document.clone());
         app.qa_history.clear();
         app.question_input.clear();
+        app.dashboard_picker_open = false;
+        app.document_expanded = false;
+        app.document_scroll = ScrollHandle::new();
+        app.document_scroll_drag = None;
         app.analysis = app
             .store
             .latest_analysis_for_document(document.id)
             .unwrap_or(None);
+        app.selected_direction = app.analysis.as_ref().and_then(default_direction);
         app.tab = Tab::Documents;
     }
     if !errors.is_empty() {
@@ -2448,6 +3399,7 @@ fn self_after_analysis(
             app.error = Some(format!("Отчёт рассчитан, но не сохранён: {error}"));
         }
     }
+    app.selected_direction = default_direction(&report);
     app.analysis = Some(report);
     cx.notify();
 }
@@ -2486,6 +3438,8 @@ fn provider_form(
     cx: &mut Context<TseckApp>,
     settings: &ConnectorSettings,
     focused: Option<FieldId>,
+    cli_probe: &CliProbeState,
+    model_menu_open: bool,
 ) -> gpui::Div {
     let mut body = div().flex().flex_col().gap_4().w_full().min_w(px(0.0));
     match settings.provider {
@@ -2529,6 +3483,14 @@ fn provider_form(
         }
         LlmProvider::OpenCode => {
             body = body
+                .child(cli_probe_card(cx, LlmProvider::OpenCode, cli_probe))
+                .child(cli_model_picker(
+                    cx,
+                    LlmProvider::OpenCode,
+                    &settings.opencode_model,
+                    cli_probe,
+                    model_menu_open,
+                ))
                 .child(
                     div()
                         .w_full()
@@ -2536,20 +3498,19 @@ fn provider_form(
                         .whitespace_normal()
                         .text_xs()
                         .text_color(rgb(theme::active().text_muted))
-                        .child("Использует установленный `opencode` и настроенные в нём провайдеры и модели. Путь к программе можно задать через TSCEK_OPENCODE_BIN."),
-                )
-                .child(ui_field(
-                    cx,
-                    FieldId::OpenCodeModel,
-                    "Модель (необязательно)",
-                    &settings.opencode_model,
-                    "например, provider/model",
-                    focused == Some(FieldId::OpenCodeModel),
-                    Some("Если пусто — opencode использует модель по умолчанию из своей конфигурации."),
-                ));
+                        .child("Установите и авторизуйте `opencode` (`opencode auth login`), затем выберите модель из списка выше. TSeck запускает `opencode run` с вашими провайдерами; путь к программе можно задать через TSCEK_OPENCODE_BIN."),
+                );
         }
         LlmProvider::ChatGpt => {
             body = body
+                .child(cli_probe_card(cx, LlmProvider::ChatGpt, cli_probe))
+                .child(cli_model_picker(
+                    cx,
+                    LlmProvider::ChatGpt,
+                    &settings.chatgpt_model,
+                    cli_probe,
+                    model_menu_open,
+                ))
                 .child(
                     div()
                         .w_full()
@@ -2557,20 +3518,467 @@ fn provider_form(
                         .whitespace_normal()
                         .text_xs()
                         .text_color(rgb(theme::active().text_muted))
-                        .child("Использует вход в ChatGPT по подписке (Plus/Pro/Team) через установленный `codex`. Путь к программе можно задать через TSCEK_CODEX_BIN."),
-                )
-                .child(ui_field(
-                    cx,
-                    FieldId::ChatGptModel,
-                    "Модель (необязательно)",
-                    &settings.chatgpt_model,
-                    "например, gpt-5",
-                    focused == Some(FieldId::ChatGptModel),
-                    Some("Если пусто — codex использует модель по умолчанию из вашего аккаунта."),
-                ));
+                        .child("Установите `codex` и выполните вход в ChatGPT (Plus/Pro/Team), затем выберите модель из списка выше или оставьте модель по умолчанию. Путь к программе можно задать через TSCEK_CODEX_BIN."),
+                );
         }
     }
     body
+}
+
+fn cli_probe_card(
+    cx: &mut Context<TseckApp>,
+    provider: LlmProvider,
+    state: &CliProbeState,
+) -> gpui::Div {
+    let t = theme::active();
+    let mut card = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(RADIUS_ROW))
+        .bg(rgb(t.bg_layer_02))
+        .border_1()
+        .border_color(rgb(t.border_base));
+    let mut head = div().flex().items_center().justify_between().gap_2();
+    if state.loading {
+        head = head.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(8.0)).rounded(px(4.0)).bg(rgb(t.warning_fg)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(t.text_base))
+                        .child("Проверяю CLI…"),
+                ),
+        );
+    } else if let Some(probe) = &state.probe {
+        let color = if probe.available {
+            t.success_fg
+        } else {
+            t.danger_fg
+        };
+        let label = if probe.available {
+            format!("CLI доступен: {}", probe.program)
+        } else {
+            format!("CLI недоступен: {}", probe.program)
+        };
+        head = head.child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(8.0)).rounded(px(4.0)).bg(rgb(color)))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(color))
+                        .child(label),
+                ),
+        );
+    } else {
+        head = head.child(
+            div()
+                .text_xs()
+                .text_color(rgb(t.text_muted))
+                .child("CLI ещё не проверялся"),
+        );
+    }
+    let retry = ui_button(
+        format!("probe-{}", provider.key()),
+        "Проверить",
+        false,
+        state.loading,
+        cx.listener(move |this, _: &ClickEvent, _, cx| this.start_cli_probe(provider, cx)),
+    );
+    card = card.child(head.child(div().flex_none().child(retry)));
+    if let Some(probe) = &state.probe {
+        if let Some(version) = &probe.version {
+            card = card.child(
+                div()
+                    .font_family(theme::FONT_MONO)
+                    .text_xs()
+                    .text_color(rgb(t.text_faint))
+                    .child(format!("Версия: {}", version)),
+            );
+        }
+        if probe.available {
+            if let Some(error) = &probe.models_error {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(t.warning_fg))
+                        .child(format!("Модели: {}", error)),
+                );
+            } else {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(t.text_muted))
+                        .child(format!("Найдено моделей: {}", probe.models.len())),
+                );
+            }
+        } else if let Some(error) = &probe.error {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(t.danger_fg))
+                    .child(error.clone()),
+            );
+        }
+    }
+    card
+}
+
+fn cli_model_picker(
+    cx: &mut Context<TseckApp>,
+    provider: LlmProvider,
+    current: &str,
+    cli_probe: &CliProbeState,
+    open: bool,
+) -> gpui::Div {
+    let t = theme::active();
+    let label = if current.trim().is_empty() {
+        "По умолчанию".to_string()
+    } else {
+        current.to_string()
+    };
+    let muted = current.trim().is_empty();
+    let mut wrap = div().flex().flex_col().gap_2().w_full().min_w(px(0.0));
+    wrap = wrap.child(
+        div()
+            .id(format!("cli-model-{}", provider.key()))
+            .w_full()
+            .min_h(px(36.0))
+            .px_4()
+            .py_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .bg(rgb(t.bg_input))
+            .border_1()
+            .border_color(rgb(if open { t.text_accent } else { t.border_base }))
+            .rounded(px(RADIUS_ROW))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.model_menu_open = !this.model_menu_open;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_sm()
+                    .text_color(rgb(if muted { t.text_muted } else { t.text_base }))
+                    .child(label),
+            )
+            .child(icon(
+                if open {
+                    "icons/chevron-up.svg"
+                } else {
+                    "icons/chevron-down.svg"
+                },
+                16.0,
+                t.text_muted,
+            )),
+    );
+    if open {
+        let mut options = div()
+            .id(format!("cli-model-list-{}", provider.key()))
+            .w_full()
+            .min_w(px(0.0))
+            .max_h(px(240.0))
+            .overflow_y_scroll()
+            .scrollbar_width(px(6.0))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_strong))
+            .rounded(px(RADIUS_ROW));
+        options = options.child(model_option(
+            cx,
+            provider,
+            String::new(),
+            "По умолчанию (из настроек CLI)".to_string(),
+            current.trim().is_empty(),
+        ));
+        if cli_probe.loading {
+            options = options.child(
+                div()
+                    .p_2()
+                    .text_xs()
+                    .text_color(rgb(t.text_muted))
+                    .child("Загружаю список моделей…"),
+            );
+        } else {
+            let models = cli_probe
+                .probe
+                .as_ref()
+                .map(|probe| probe.models.clone())
+                .unwrap_or_default();
+            if models.is_empty() {
+                options = options.child(
+                    div()
+                        .p_2()
+                        .text_xs()
+                        .text_color(rgb(t.text_muted))
+                        .child("Список моделей не получен"),
+                );
+            }
+            for model in models {
+                let selected = current == model;
+                options = options.child(model_option(cx, provider, model.clone(), model, selected));
+            }
+        }
+        wrap = wrap.child(options);
+    }
+    wrap
+}
+
+fn model_option(
+    cx: &mut Context<TseckApp>,
+    provider: LlmProvider,
+    value: String,
+    label: String,
+    selected: bool,
+) -> impl IntoElement {
+    let t = theme::active();
+    let bg = if selected {
+        t.bg_layer_02
+    } else {
+        t.bg_layer_01
+    };
+    let hover_bg = t.bg_layer_02;
+    let option_id = if value.is_empty() {
+        format!("model-opt-{}-default", provider.key())
+    } else {
+        format!(
+            "model-opt-{}-{}",
+            provider.key(),
+            value
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+                .collect::<String>()
+        )
+    };
+    div()
+        .id(option_id)
+        .w_full()
+        .min_w(px(0.0))
+        .px_3()
+        .py_2()
+        .rounded(px(RADIUS_ROW))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .cursor_pointer()
+        .bg(rgb(bg))
+        .hover(move |style| style.bg(rgb(hover_bg)))
+        .child(
+            div()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(if selected { t.text_accent } else { t.text_base }))
+                .child(label),
+        )
+        .when(selected, |this| {
+            this.child(icon("icons/check.svg", 14.0, t.text_accent))
+        })
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            match provider {
+                LlmProvider::OpenCode => this.settings.opencode_model = value.clone(),
+                LlmProvider::ChatGpt => this.settings.chatgpt_model = value.clone(),
+                LlmProvider::OpenAi => {}
+            }
+            this.model_menu_open = false;
+            cx.notify();
+        }))
+}
+
+fn fade_up(id: impl Into<gpui::ElementId>, element: gpui::Div) -> impl IntoElement {
+    element.with_animation(
+        id,
+        Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
+        |element, delta| {
+            element
+                .opacity(delta)
+                .relative()
+                .top(px((1.0 - delta) * 10.0))
+        },
+    )
+}
+
+fn metric_card(t: &theme::Theme, label: &'static str) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w(px(220.0))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_5()
+        .bg(rgb(t.bg_layer_01))
+        .border_1()
+        .border_color(rgb(t.border_base))
+        .rounded(px(RADIUS_PANEL))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(t.text_faint))
+                .child(label),
+        )
+}
+
+fn progress_row(
+    id: String,
+    label: &'static str,
+    fraction: f32,
+    color: u32,
+    t: &theme::Theme,
+) -> impl IntoElement {
+    let fraction = fraction.clamp(0.0, 1.0);
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(t.text_faint)).child(label))
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_xs()
+                        .text_color(rgb(t.text_muted))
+                        .child(format!("{:.0}%", fraction * 100.0)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(8.0))
+                .rounded(px(4.0))
+                .bg(rgb(t.bg_layer_03))
+                .child(
+                    div()
+                        .h(px(8.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(color))
+                        .with_animation(
+                            id,
+                            Animation::new(Duration::from_millis(650))
+                                .with_easing(ease_out_quint()),
+                            move |el, delta| el.w(relative(fraction * delta)),
+                        ),
+                ),
+        )
+}
+
+fn severity_chip(
+    label: &'static str,
+    count: usize,
+    color: u32,
+    t: &theme::Theme,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded(px(4.0))
+        .bg(rgb(t.bg_layer_02))
+        .child(div().size(px(6.0)).rounded(px(3.0)).bg(rgb(color)))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(t.text_muted))
+                .child(format!("{label}: {count}")),
+        )
+}
+
+fn ring_gauge(
+    id: String,
+    fraction: f32,
+    color: u32,
+    track: u32,
+    size_px: f32,
+    center: String,
+) -> impl IntoElement {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let radius = 42.0f32;
+    let circumference = 2.0 * std::f32::consts::PI * radius;
+    let dash = circumference * fraction;
+    let track_svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"{radius}\" fill=\"none\" stroke=\"#000\" stroke-width=\"9\"/></svg>"
+    );
+    let progress_svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"{radius}\" fill=\"none\" stroke=\"#000\" stroke-width=\"9\" stroke-linecap=\"round\" stroke-dasharray=\"{dash:.2} {circumference:.2}\" transform=\"rotate(-90 50 50)\"/></svg>"
+    );
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            svg()
+                .data(track_svg.as_bytes())
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size(px(size_px))
+                .text_color(rgb(track)),
+        )
+        .child(
+            svg()
+                .data(progress_svg.as_bytes())
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size(px(size_px))
+                .text_color(rgb(color))
+                .with_animation(
+                    format!("ring-{id}"),
+                    Animation::new(Duration::from_millis(650)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(0.25 + 0.75 * delta),
+                ),
+        )
+        .child(
+            div()
+                .font_family(theme::FONT_MONO)
+                .text_lg()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(color))
+                .child(center),
+        )
 }
 
 fn icon(path: &'static str, size: f32, color: u32) -> impl IntoElement {
@@ -2641,144 +4049,6 @@ fn empty_state(title: &'static str, detail: &'static str) -> gpui::Div {
                 .text_color(rgb(theme::active().text_muted))
                 .child(detail),
         )
-}
-
-fn kpi_card(label: &'static str, value: &str, hint: &str) -> impl IntoElement {
-    div()
-        .flex_1()
-        .min_w(px(150.0))
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_5()
-        .bg(rgb(theme::active().bg_layer_01))
-        .border_1()
-        .border_color(rgb(theme::active().border_base))
-        .rounded(px(RADIUS_PANEL))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme::active().text_faint))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_2xl()
-                .font_family(theme::FONT_MONO)
-                .font_weight(FontWeight::BOLD)
-                .child(value.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::active().text_muted))
-                .child(hint.to_string()),
-        )
-}
-
-fn hours_chart(report: &AnalysisReport) -> impl IntoElement {
-    let max = report
-        .directions
-        .iter()
-        .map(|item| item.hours)
-        .fold(0.0f32, f32::max)
-        .max(0.1);
-    let mut chart = div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .p_5()
-        .bg(rgb(theme::active().bg_layer_01))
-        .border_1()
-        .border_color(rgb(theme::active().border_base))
-        .rounded(px(RADIUS_PANEL))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Часы по направлениям"),
-        );
-    for direction in Direction::ALL {
-        let item = report
-            .directions
-            .iter()
-            .find(|item| item.direction == direction);
-        let (hours, confidence, count) = item
-            .map(|item| (item.hours, item.confidence, item.requirement_count))
-            .unwrap_or((0.0, 0.0, 0));
-        let pct = (hours / max).clamp(0.0, 1.0);
-        chart = chart.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .w(px(84.0))
-                        .text_xs()
-                        .text_color(rgb(theme::active().text_muted))
-                        .child(direction.title()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(8.0))
-                        .bg(rgb(theme::active().bg_layer_02))
-                        .rounded(px(4.0))
-                        .child(
-                            div()
-                                .h(px(8.0))
-                                .rounded(px(4.0))
-                                .bg(rgb(if hours > 0.0 {
-                                    theme::direction_color(direction)
-                                } else {
-                                    theme::active().bg_layer_03
-                                }))
-                                .w(relative(pct)),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(68.0))
-                        .text_xs()
-                        .text_color(rgb(theme::active().text_base))
-                        .font_family(theme::FONT_MONO)
-                        .child(format!("{hours:.1} ч")),
-                )
-                .child(
-                    div()
-                        .w(px(116.0))
-                        .text_xs()
-                        .text_color(rgb(theme::active().text_faint))
-                        .font_family(theme::FONT_MONO)
-                        .child(format!("{count} тр · {:.0}%", confidence * 100.0)),
-                ),
-        );
-    }
-    chart
-}
-
-fn risk_section(title: &'static str, body: impl IntoElement) -> impl IntoElement {
-    div()
-        .w_full()
-        .min_w(px(0.0))
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_5()
-        .bg(rgb(theme::active().bg_layer_01))
-        .border_1()
-        .border_color(rgb(theme::active().border_base))
-        .rounded(px(RADIUS_PANEL))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme::active().text_faint))
-                .child(title),
-        )
-        .child(body)
 }
 
 fn risk_card(risk: &RiskItem) -> impl IntoElement {
@@ -3215,7 +4485,6 @@ fn app_menus() -> Vec<Menu> {
             MenuItem::action("Документы", ShowDocuments),
             MenuItem::action("Вопросы по ТЗ", ShowQa),
             MenuItem::action("Команда", ShowTeam),
-            MenuItem::action("Отчёт", ShowReport),
             MenuItem::action("Настройки", ShowSettings),
             MenuItem::separator(),
             MenuItem::action("Свернуть / развернуть панель", ToggleSidebar),
@@ -3270,8 +4539,7 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-2", ShowDocuments, None),
         KeyBinding::new("cmd-3", ShowQa, None),
         KeyBinding::new("cmd-4", ShowTeam, None),
-        KeyBinding::new("cmd-5", ShowReport, None),
-        KeyBinding::new("cmd-6", ShowSettings, None),
+        KeyBinding::new("cmd-5", ShowSettings, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("cmd-z", UndoField, None),
         KeyBinding::new("cmd-shift-z", RedoField, None),

@@ -398,12 +398,7 @@ impl Store {
             )
             .optional()
             .map_err(db_error)?;
-        match json {
-            Some(json) => serde_json::from_str(&json)
-                .map(Some)
-                .map_err(|error| format!("не удалось прочитать сохранённый отчёт: {error}")),
-            None => Ok(None),
-        }
+        parse_current_report(json)
     }
 
     pub fn latest_analysis_for_document(
@@ -419,12 +414,24 @@ impl Store {
             )
             .optional()
             .map_err(db_error)?;
-        match json {
-            Some(json) => serde_json::from_str(&json)
-                .map(Some)
-                .map_err(|error| format!("не удалось прочитать сохранённый отчёт: {error}")),
-            None => Ok(None),
+        parse_current_report(json)
+    }
+}
+
+/// Decode a stored report, hiding legacy heuristic-only reports (`used_llm = false`)
+/// so the UI never shows base estimates from the removed fallback mode.
+fn parse_current_report(json: Option<String>) -> Result<Option<AnalysisReport>, String> {
+    match json {
+        Some(json) => {
+            let report: AnalysisReport = serde_json::from_str(&json)
+                .map_err(|error| format!("не удалось прочитать сохранённый отчёт: {error}"))?;
+            if report.used_llm {
+                Ok(Some(report))
+            } else {
+                Ok(None)
+            }
         }
+        None => Ok(None),
     }
 }
 

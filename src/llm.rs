@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -114,6 +114,230 @@ fn find_program(program: &str, name: &str, env_hint: &str) -> Result<String, Str
     Err(format!(
         "программа `{name}` не найдена; установите и авторизуйте её или задайте путь в переменной {env_hint}"
     ))
+}
+
+/// Result of probing a local CLI connector: whether the program runs and
+/// which models its CLI reports.
+#[derive(Debug, Clone)]
+pub struct CliProbe {
+    pub available: bool,
+    pub program: String,
+    pub version: Option<String>,
+    pub models: Vec<String>,
+    pub error: Option<String>,
+    pub models_error: Option<String>,
+}
+
+/// Probe the configured CLI for the selected provider: execute `--version`
+/// and ask the CLI for its model list (`opencode models`; Codex tries
+/// `codex models` when the installed version supports it).
+pub fn probe_cli(provider: LlmProvider) -> CliProbe {
+    let (env_key, default_program, label) = match provider {
+        LlmProvider::OpenCode => ("TSCEK_OPENCODE_BIN", "opencode", "opencode"),
+        LlmProvider::ChatGpt => ("TSCEK_CODEX_BIN", "codex", "codex"),
+        LlmProvider::OpenAi => {
+            return CliProbe {
+                available: false,
+                program: String::new(),
+                version: None,
+                models: Vec::new(),
+                error: Some("этот провайдер не использует CLI".to_string()),
+                models_error: None,
+            };
+        }
+    };
+    let configured = std::env::var(env_key).unwrap_or_else(|_| default_program.to_string());
+    let program = match find_program(&configured, label, env_key) {
+        Ok(program) => program,
+        Err(error) => {
+            return CliProbe {
+                available: false,
+                program: configured,
+                version: None,
+                models: Vec::new(),
+                error: Some(error),
+                models_error: None,
+            };
+        }
+    };
+
+    let version_result = run_cli_raw(&program, &["--version"]);
+    let mut available = false;
+    let mut version = None;
+    let mut error = None;
+    match version_result {
+        Ok(output) => {
+            available = true;
+            version = output
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_string);
+        }
+        Err(error_text) => error = Some(format!("не удалось запустить `{label}`: {error_text}")),
+    }
+
+    let models_result = match provider {
+        LlmProvider::OpenCode => {
+            run_cli_raw(&program, &["models"]).map(|output| parse_model_lines(&output))
+        }
+        LlmProvider::ChatGpt => {
+            run_cli_raw(&program, &["models"]).map(|output| parse_codex_models(&output))
+        }
+        LlmProvider::OpenAi => unreachable!(),
+    };
+    let mut models = Vec::new();
+    let mut models_error = None;
+    match models_result {
+        Ok(list) => {
+            available = true;
+            models = list;
+        }
+        Err(models_error_text) => {
+            if available {
+                models_error = Some(format!(
+                    "список моделей недоступен ({models_error_text}); используется модель по умолчанию"
+                ));
+            } else {
+                let base = error.take().unwrap_or_default();
+                error = Some(if base.is_empty() {
+                    models_error_text
+                } else {
+                    format!("{base}; {models_error_text}")
+                });
+            }
+        }
+    }
+    if available {
+        error = None;
+    }
+    CliProbe {
+        available,
+        program,
+        version,
+        models,
+        error,
+        models_error,
+    }
+}
+
+fn run_cli_raw(program: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("NO_COLOR", "1")
+        .output()
+        .map_err(|error| format!("{error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        let stripped = strip_ansi(&detail);
+        let detail = truncate_chars(&stripped, 300);
+        return Err(if detail.is_empty() {
+            format!("код выхода {:?}", output.status.code())
+        } else {
+            detail
+        });
+    }
+    Ok(strip_ansi(&stdout))
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else if ch != '\r' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_model_lines(output: &str) -> Vec<String> {
+    let output = strip_ansi(output);
+    let mut models = Vec::new();
+    for line in output.lines() {
+        let line = line.trim().trim_start_matches(['-', '*', '•', ' ']);
+        if line.is_empty() {
+            continue;
+        }
+        let token = line.split_whitespace().next().unwrap_or("");
+        let token = token.trim_matches(|ch: char| ch == ',' || ch == ';');
+        if !token.is_empty() && !models.iter().any(|existing| existing == token) {
+            models.push(token.to_string());
+        }
+    }
+    models
+}
+
+fn parse_codex_models(output: &str) -> Vec<String> {
+    let output = strip_ansi(output);
+    let trimmed = output.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+    {
+        let mut models = Vec::new();
+        let items = value
+            .get("models")
+            .and_then(Value::as_array)
+            .or_else(|| value.as_array());
+        if let Some(items) = items {
+            for item in items {
+                let candidate = item.as_str().map(str::to_string).or_else(|| {
+                    item.get("slug")
+                        .or_else(|| item.get("id"))
+                        .or_else(|| item.get("model"))
+                        .or_else(|| item.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+                if let Some(model) = candidate
+                    && !model.trim().is_empty()
+                    && !models.iter().any(|existing| existing == &model)
+                {
+                    models.push(model);
+                }
+            }
+        }
+        if !models.is_empty() {
+            return models;
+        }
+    }
+    let mut models = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_lowercase();
+        if lower.starts_with("model ") || lower.starts_with("model\t") {
+            continue;
+        }
+        let token = line.split_whitespace().next().unwrap_or("");
+        let token = token.trim_matches(|ch: char| ch == ',' || ch == ';');
+        if token.is_empty()
+            || token.eq_ignore_ascii_case("model")
+            || token.eq_ignore_ascii_case("models")
+        {
+            continue;
+        }
+        if !models.iter().any(|existing| existing == token) {
+            models.push(token.to_string());
+        }
+    }
+    models
 }
 
 /// OpenAI-compatible `/chat/completions` connector. The base URL is
@@ -256,26 +480,65 @@ fn combine_prompt(system: &str, user: &str) -> String {
 }
 
 fn run_cli(mut command: Command, program: &str, label: &str) -> Result<String, String> {
-    let output = command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("NO_COLOR", "1")
-        .output()
+        .spawn()
         .map_err(|error| {
-            format!("не удалось запустить `{program}` ({label}): {error}. Установлен ли CLI и доступен ли он в PATH?")
+            format!(
+                "не удалось запустить `{program}` ({label}): {error}. Установлен ли CLI и доступен ли он в PATH?"
+            )
         })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("`{label}`: нет stdout"))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("`{label}`: нет stderr"))?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buffer);
+        buffer
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buffer);
+        buffer
+    });
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(format!("`{label}` не ответил за 300 секунд"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(format!("`{label}`: {error}")),
+        }
+    };
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
             "`{label}` завершился с кодом {:?}: {}",
-            output.status.code(),
+            status.code(),
             truncate_chars(stderr.trim(), 500)
         ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     if stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
             "`{label}` вернул пустой ответ: {}",
             truncate_chars(stderr.trim(), 500)
@@ -479,5 +742,34 @@ mod tests {
         let both = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(both.contains("exec --skip-git-repo-check sys"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn model_list_parsers_handle_cli_output() {
+        let opencode = "openai/gpt-5.6-luna\nopenai/gpt-6-astra\nopenai/gpt-5.6-luna\n";
+        assert_eq!(
+            parse_model_lines(opencode),
+            vec![
+                "openai/gpt-5.6-luna".to_string(),
+                "openai/gpt-6-astra".to_string()
+            ]
+        );
+        let json = r#"{"models":[{"slug":"gpt-5.4"},{"id":"gpt-5.5"},"gpt-5.6"]}"#;
+        assert_eq!(
+            parse_codex_models(json),
+            vec![
+                "gpt-5.4".to_string(),
+                "gpt-5.5".to_string(),
+                "gpt-5.6".to_string()
+            ]
+        );
+        let table = "MODEL PROVIDER DEFAULT\ngpt-5.4 openai yes\ngpt-5.5 openai no\n";
+        assert_eq!(
+            parse_codex_models(table),
+            vec!["gpt-5.4".to_string(), "gpt-5.5".to_string()]
+        );
+        assert_eq!(
+            parse_model_lines("\u{1b}[32mopenai/gpt-5\u{1b}[0m\n"),
+            vec!["openai/gpt-5"]
+        );
     }
 }

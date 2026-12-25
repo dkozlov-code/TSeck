@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tseck::analysis;
 use tseck::db::Store;
 use tseck::document;
+use tseck::llm::LlmConnector;
 use tseck::model::{
     BlockKind, ConnectorSettings, DocumentRecord, LlmProvider, RiskSeverity, TeamMember,
 };
@@ -16,6 +17,25 @@ fn temp_path(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("tseck-it-{}-{id}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     dir.join(name)
+}
+
+struct MockLlm;
+
+impl LlmConnector for MockLlm {
+    fn name(&self) -> &'static str {
+        "Mock LLM"
+    }
+    fn complete(&self, _system: &str, user: &str) -> Result<String, String> {
+        let block_id = user
+            .split("block_id=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        Ok(format!(
+            r#"{{"hours": 12, "confidence": 0.8, "rationale": "Mock оценка", "estimates": [{{"block_id": {block_id}, "hours": 10, "confidence": 0.8}}], "mismatches": [], "risks": [{{"block_ids": [{block_id}], "title": "Mock риск", "detail": "Проверить интеграцию", "severity": "high"}}]}}"#
+        ))
+    }
 }
 
 fn markdown_fixture() -> &'static str {
@@ -115,7 +135,7 @@ fn sqlite_store_keeps_profile_settings_documents_and_analysis() {
     assert_eq!(loaded_doc.name, "tz.md");
 
     let team = store.list_members().unwrap();
-    let report = analysis::analyze_with_connector(&loaded_doc, &team, &loaded, None);
+    let report = analysis::analyze_with_connector(&loaded_doc, &team, &MockLlm).expect("analysis");
     store.save_analysis(&report).expect("save analysis");
     let latest = store.latest_analysis().unwrap().expect("latest analysis");
     assert_eq!(latest.document_id, loaded_doc.id);
@@ -182,8 +202,8 @@ fn report_pdf_passes_back_through_docling_with_page_anchor() {
         blocks,
         created_at: "2026-01-01T00:00:00Z".to_string(),
     };
-    let settings = ConnectorSettings::default();
-    let report = analysis::analyze_with_connector(&document, &sample_team(), &settings, None);
+    let report =
+        analysis::analyze_with_connector(&document, &sample_team(), &MockLlm).expect("analysis");
     assert!(!report.requirements.is_empty());
     assert!(
         report.risks.iter().any(

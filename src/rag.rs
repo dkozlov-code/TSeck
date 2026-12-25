@@ -278,7 +278,6 @@ pub struct RagAnswer {
     pub citations: Vec<Citation>,
     pub used_llm: bool,
     pub provider: String,
-    pub warning: Option<String>,
 }
 
 impl RagIndex {
@@ -382,71 +381,54 @@ impl RagIndex {
     }
 }
 
-/// Ask a question about the document. Uses the configured LLM connector when
-/// available; on any connector failure returns an extractive offline answer
-/// with a warning instead of failing the request.
-pub fn ask(document: &DocumentRecord, question: &str, settings: &ConnectorSettings) -> RagAnswer {
+/// Ask a question about the document using the configured LLM connector.
+/// Retrieval failures or a missing/invalid model answer are returned as an
+/// error; no extractive/heuristic fallback answer is produced.
+pub fn ask(
+    document: &DocumentRecord,
+    question: &str,
+    settings: &ConnectorSettings,
+) -> Result<RagAnswer, String> {
     let question = question.trim().to_string();
     if question.is_empty() {
-        return RagAnswer {
+        return Ok(RagAnswer {
             question,
             answer: "Введите вопрос по разобранному ТЗ.".to_string(),
             citations: Vec::new(),
             used_llm: false,
             provider: "Мини-RAG".to_string(),
-            warning: None,
-        };
+        });
     }
     let index = RagIndex::build(document);
     if index.is_empty() {
-        return RagAnswer {
+        return Ok(RagAnswer {
             question,
             answer: "В документе нет текста для поиска.".to_string(),
             citations: Vec::new(),
             used_llm: false,
             provider: "Мини-RAG".to_string(),
-            warning: None,
-        };
+        });
     }
     let hits = index.retrieve(&question, TOP_K);
     if hits.is_empty() {
-        return RagAnswer {
+        return Ok(RagAnswer {
             question,
             answer: "В разобранном ТЗ не найдено фрагментов, относящихся к этому вопросу. Уточните формулировку или проверьте, что нужный раздел есть в документе.".to_string(),
             citations: Vec::new(),
             used_llm: false,
             provider: "Мини-RAG".to_string(),
-            warning: None,
-        };
+        });
     }
 
-    let failure_warning;
-    match build_connector(settings) {
-        Ok(connector) => match ask_llm(connector.as_ref(), document, &question, &hits) {
-            Ok((answer, citations)) => {
-                return RagAnswer {
-                    question,
-                    answer,
-                    citations,
-                    used_llm: true,
-                    provider: connector.name().to_string(),
-                    warning: None,
-                };
-            }
-            Err(error) => {
-                failure_warning = Some(format!(
-                    "Не удалось получить ответ через {} ({error}); показан ответ по тексту документа.",
-                    connector.name()
-                ));
-            }
-        },
-        Err(error) => {
-            failure_warning = Some(format!(
-                "Не удалось подключиться к модели ({error}); показан ответ по тексту документа."
-            ));
-        }
-    }
-    extractive_answer(document, question, &hits, failure_warning)
+    let connector = build_connector(settings)?;
+    let (answer, citations) = ask_llm(connector.as_ref(), document, &question, &hits)?;
+    Ok(RagAnswer {
+        question,
+        answer,
+        citations,
+        used_llm: true,
+        provider: connector.name().to_string(),
+    })
 }
 
 fn ask_llm(
@@ -506,60 +488,6 @@ fn ask_llm(
     Ok((answer, citations))
 }
 
-fn extractive_answer(
-    _document: &DocumentRecord,
-    question: String,
-    hits: &[(f32, &RagChunk)],
-    warning: Option<String>,
-) -> RagAnswer {
-    let query_tokens: HashSet<String> = tokenize(&question).into_iter().collect();
-    let mut sentences: Vec<(usize, String, Citation)> = Vec::new();
-    for (_, chunk) in hits.iter().take(3) {
-        for sentence in split_sentences(&chunk.text) {
-            let sentence_tokens: HashSet<String> = tokenize(&sentence).into_iter().collect();
-            let overlap = sentence_tokens.intersection(&query_tokens).count();
-            if overlap > 0 || sentences.is_empty() {
-                sentences.push((overlap, sentence, chunk.citation.clone()));
-            }
-        }
-    }
-    sentences.sort_by_key(|item| std::cmp::Reverse(item.0));
-    sentences.dedup_by(|a, b| a.1 == b.1);
-    let chosen: Vec<(usize, String, Citation)> = sentences.into_iter().take(3).collect();
-    let answer = if chosen.is_empty() {
-        format!(
-            "Наиболее релевантный фрагмент ТЗ: «{}».",
-            truncate_chars(&hits[0].1.text, 400)
-        )
-    } else {
-        let quotes: Vec<String> = chosen
-            .iter()
-            .map(|(_, sentence, _)| format!("«{}»", truncate_chars(sentence.trim(), 260)))
-            .collect();
-        format!("По данным ТЗ: {}.", quotes.join("; "))
-    };
-    let mut citations = Vec::new();
-    for (_, _, citation) in chosen {
-        if !citations
-            .iter()
-            .any(|existing: &Citation| existing.block_id == citation.block_id)
-        {
-            citations.push(citation);
-        }
-    }
-    if citations.is_empty() {
-        citations.push(hits[0].1.citation.clone());
-    }
-    RagAnswer {
-        question,
-        answer,
-        citations,
-        used_llm: false,
-        provider: "По тексту документа".to_string(),
-        warning,
-    }
-}
-
 fn split_block(block: &Block) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
@@ -607,22 +535,6 @@ fn char_boundary(text: &str, max_chars: usize) -> usize {
         .nth(max_chars)
         .map(|(index, _)| index)
         .unwrap_or(text.len())
-}
-
-fn split_sentences(text: &str) -> Vec<String> {
-    let mut sentences = Vec::new();
-    let mut current = String::new();
-    for ch in text.chars() {
-        current.push(ch);
-        if matches!(ch, '.' | '!' | '?' | ';' | '\n') && current.trim().chars().count() >= 12 {
-            sentences.push(current.trim().to_string());
-            current.clear();
-        }
-    }
-    if current.trim().chars().count() >= 4 {
-        sentences.push(current.trim().to_string());
-    }
-    sentences
 }
 
 fn tokenize(text: &str) -> Vec<String> {
@@ -711,37 +623,33 @@ mod tests {
     }
 
     #[test]
-    fn extractive_fallback_contains_quote_and_citation() {
+    fn empty_and_unrelated_questions_are_handled_without_calling_model() {
         let doc = document();
-        let index = RagIndex::build(&doc);
-        let hits = index.retrieve("Какой срок реализации первого этапа?", TOP_K);
-        assert!(!hits.is_empty());
-        let answer = extractive_answer(
-            &doc,
-            "Какой срок реализации первого этапа?".to_string(),
-            &hits,
-            None,
-        );
-        assert!(!answer.used_llm);
-        assert!(answer.answer.contains("30 дней"));
-        assert!(!answer.citations.is_empty());
-        assert_eq!(answer.citations[0].page, Some(1));
-        assert!(answer.citations[0].line_start >= 1);
-        assert!(answer.warning.is_none());
+        let settings = ConnectorSettings::default();
+        let empty = ask(&doc, "   ", &settings).expect("empty question");
+        assert!(empty.answer.contains("Введите вопрос"));
+        let unrelated =
+            ask(&doc, "рецепт борща и космические корабли", &settings).expect("no relevant chunks");
+        assert!(unrelated.citations.is_empty());
+        assert!(!unrelated.used_llm);
     }
 
     #[test]
-    fn empty_question_and_unrelated_question_are_handled() {
+    fn llm_error_is_returned_instead_of_extractive_fallback() {
+        struct Broken;
+        impl LlmConnector for Broken {
+            fn name(&self) -> &'static str {
+                "Broken RAG LLM"
+            }
+            fn complete(&self, _: &str, _: &str) -> Result<String, String> {
+                Err("сеть недоступна".to_string())
+            }
+        }
         let doc = document();
-        let settings = ConnectorSettings::default();
-        let empty = ask(&doc, "   ", &settings);
-        assert!(empty.answer.contains("Введите вопрос"));
         let index = RagIndex::build(&doc);
-        assert!(
-            index
-                .retrieve("рецепт борща и космические корабли", TOP_K)
-                .is_empty()
-        );
+        let hits = index.retrieve("время отклика API", TOP_K);
+        let error = ask_llm(&Broken, &doc, "время отклика?", &hits).unwrap_err();
+        assert!(error.contains("сеть недоступна"));
     }
 
     struct MockLlm;

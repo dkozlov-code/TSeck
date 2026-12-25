@@ -1,4 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+//! LLM-driven analysis of a technical specification.
+//!
+//! The model evaluates every work direction separately and returns strict JSON
+//! with hours, confidence, rationale, feature estimates, mismatches and risks.
+//! The pipeline never substitutes heuristic hour estimates: if the configured
+//! model fails or returns an invalid answer, the analysis fails with an error.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -11,66 +16,15 @@ use crate::model::{
     MismatchItem, RequirementEstimate, RiskItem, RiskSeverity, TeamMember,
 };
 
-const COMPLEXITY_KEYWORDS: &[&str] = &[
-    "интеграц",
-    "микросервис",
-    "миграц",
-    "высоконагруж",
-    "безопасност",
-    "шифрован",
-    "отказоустойчив",
-    "24/7",
-    "sso",
-    "алгоритм",
-    "машинн",
-    "искусственн",
-    "нейросет",
-    "аналитик",
-    "реалтайм",
-    "реальное время",
-    "геолокац",
-    "платеж",
-    "платёж",
-    "эквайринг",
-    "маркировк",
-    "импорт",
-    "экспорт",
-    "уведомлен",
-    "ролев",
-    "аудит",
-];
-
-const MODAL_WORDS: &[&str] = &[
-    "должен",
-    "должна",
-    "должно",
-    "должны",
-    "необходимо",
-    "требуется",
-    "обеспечить",
-    "must",
-    "shall",
-    "required",
-];
-
-/// Run the configured analysis pipeline (heuristic + optional LLM).
+/// Run the configured LLM analysis. Any connector or model error is returned
+/// to the caller; no offline/heuristic report is produced as a fallback.
 pub fn analyze(
     document: &DocumentRecord,
     members: &[TeamMember],
     settings: &ConnectorSettings,
-) -> AnalysisReport {
-    let mut warnings = Vec::new();
-    let connector = match build_connector(settings) {
-        Ok(connector) => Some(connector),
-        Err(error) => {
-            warnings.push(format!("Модель не использована: {error}"));
-            None
-        }
-    };
-    let mut report = analyze_with_connector(document, members, settings, connector.as_deref());
-    warnings.extend(report.warnings);
-    report.warnings = warnings;
-    report
+) -> Result<AnalysisReport, String> {
+    let connector = build_connector(settings)?;
+    analyze_with_connector(document, members, connector.as_ref())
 }
 
 /// Analysis with an explicitly supplied connector (used by tests and callers
@@ -78,231 +32,211 @@ pub fn analyze(
 pub fn analyze_with_connector(
     document: &DocumentRecord,
     members: &[TeamMember],
-    _settings: &ConnectorSettings,
-    connector: Option<&dyn LlmConnector>,
-) -> AnalysisReport {
-    let requirements = extract_requirements(document);
-    let mut warnings = Vec::new();
-    let profile_lower = members
-        .iter()
-        .map(|member| format!("{} {}", member.role, member.stack))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    connector: &dyn LlmConnector,
+) -> Result<AnalysisReport, String> {
+    let candidates = extract_requirements(document);
+    if candidates.is_empty() {
+        return Err("В документе не найдено требований для анализа".to_string());
+    }
 
-    let mut estimates: Vec<RequirementEstimate> = requirements
+    // Keyword-based direction routing only decides which candidate block list
+    // is sent to each direction prompt. All hours, confidence values, feature
+    // estimates, risks and mismatches come from the model response.
+    let candidate_directions: Vec<Direction> = candidates
         .iter()
-        .enumerate()
-        .map(|(index, requirement)| {
+        .map(|requirement| {
             let combined = format!(
                 "{} {}",
                 requirement.heading_path.join(" "),
                 requirement.text
             );
-            let (direction, matches) = detect_direction(&combined);
-            let (hours, confidence) = heuristic_hours(&requirement.text, matches);
-            RequirementEstimate {
-                id: format!("R-{:03}", index + 1),
-                block_id: requirement.block_id,
-                text: requirement.text.clone(),
-                direction,
-                hours,
-                confidence,
-                citation: requirement.citation.clone(),
-            }
+            detect_direction(&combined).0
         })
         .collect();
 
-    let mut llm_overrides: HashMap<Direction, LlmDirectionOverride> = HashMap::new();
-    let mut llm_risks: Vec<RiskItem> = Vec::new();
-    let mut llm_mismatches: Vec<MismatchItem> = Vec::new();
-    let mut used_llm = false;
+    let mut requirements: Vec<RequirementEstimate> = Vec::new();
+    let mut directions: Vec<DirectionEstimate> = Vec::new();
+    let mut risks: Vec<RiskItem> = Vec::new();
+    let mut mismatches: Vec<MismatchItem> = Vec::new();
 
-    if let Some(connector) = connector {
-        for direction in Direction::ALL {
-            let relevant: Vec<usize> = estimates
-                .iter()
-                .enumerate()
-                .filter(|(_, estimate)| estimate.direction == direction)
-                .map(|(index, _)| index)
-                .collect();
-            if relevant.is_empty() {
+    for direction in Direction::ALL {
+        let relevant: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| candidate_directions[*index] == direction)
+            .map(|(index, _)| index)
+            .collect();
+        if relevant.is_empty() {
+            directions.push(DirectionEstimate {
+                direction,
+                hours: 0.0,
+                confidence: 0.0,
+                requirement_count: 0,
+                rationale: "Нет требований по этому направлению".to_string(),
+            });
+            continue;
+        }
+
+        let user_prompt =
+            build_direction_user_prompt(document, direction, members, &candidates, &relevant);
+        let raw = connector
+            .complete(&direction_system_prompt(direction), &user_prompt)
+            .map_err(|error| format!("Модель [{}]: {error}", direction.title()))?;
+        let answer = parse_direction_answer(&raw).map_err(|error| {
+            format!(
+                "Модель [{}]: некорректный ответ: {error}",
+                direction.title()
+            )
+        })?;
+        if !answer.hours.is_finite() || answer.hours < 0.0 {
+            return Err(format!(
+                "Модель [{}]: некорректная оценка часов",
+                direction.title()
+            ));
+        }
+
+        let LlmDirectionAnswer {
+            hours: answer_hours,
+            confidence: answer_confidence,
+            rationale,
+            estimates,
+            mismatches: answer_mismatches,
+            risks: answer_risks,
+        } = answer;
+
+        let mut dir_features: Vec<RequirementEstimate> = Vec::new();
+        for item in estimates {
+            if !item.hours.is_finite() || item.hours <= 0.0 {
                 continue;
             }
-            let user_prompt = build_direction_user_prompt(
-                document,
+            let Some(index) = relevant
+                .iter()
+                .copied()
+                .find(|&index| candidates[index].block_id == item.block_id)
+            else {
+                continue;
+            };
+            let candidate = &candidates[index];
+            if dir_features
+                .iter()
+                .any(|feature| feature.block_id == candidate.block_id)
+            {
+                continue;
+            }
+            dir_features.push(RequirementEstimate {
+                id: String::new(),
+                block_id: candidate.block_id,
+                text: candidate.text.clone(),
                 direction,
-                members,
-                &requirements,
-                &estimates,
-                &relevant,
-            );
-            let system_prompt = direction_system_prompt(direction);
-            let raw = match connector.complete(&system_prompt, &user_prompt) {
-                Ok(raw) => raw,
-                Err(error) => {
-                    warnings.push(format!(
-                        "Модель [{}/{}]: {error}; использована базовая оценка",
-                        connector.name(),
-                        direction.title()
-                    ));
-                    continue;
-                }
+                hours: round_half(item.hours.clamp(0.5, 10_000.0)),
+                confidence: clamp_confidence(item.confidence),
+                citation: candidate.citation.clone(),
+            });
+        }
+
+        let feature_sum: f32 = dir_features.iter().map(|feature| feature.hours).sum();
+        let hours = if answer_hours > 0.0 {
+            round_half(answer_hours.clamp(0.5, 100_000.0))
+        } else {
+            round_half(feature_sum)
+        };
+        if hours > 0.0 && dir_features.is_empty() {
+            return Err(format!(
+                "Модель [{}] вернула оценку без списка фич",
+                direction.title()
+            ));
+        }
+
+        let confidence = if answer_confidence.is_finite() && answer_confidence > 0.0 {
+            clamp_confidence(answer_confidence)
+        } else if !dir_features.is_empty() {
+            weighted_confidence(&dir_features)
+        } else {
+            0.0
+        };
+        let rationale = if rationale.trim().is_empty() {
+            "Оценка модели".to_string()
+        } else {
+            truncate_chars(rationale.trim(), 500)
+        };
+
+        for mismatch in answer_mismatches {
+            let missing: Vec<String> = mismatch
+                .missing
+                .into_iter()
+                .map(|value| truncate_chars(value.trim(), 80))
+                .filter(|value| !value.is_empty())
+                .take(8)
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let Some(block) = document
+                .blocks
+                .iter()
+                .find(|block| block.id == mismatch.block_id)
+            else {
+                return Err(format!(
+                    "Модель [{}]: несоответствие ссылается на несуществующий блок {}",
+                    direction.title(),
+                    mismatch.block_id
+                ));
             };
-            let answer = match parse_direction_answer(&raw) {
-                Ok(answer) => answer,
-                Err(error) => {
-                    warnings.push(format!(
-                        "Модель [{}/{}]: некорректный ответ ({error}); использована базовая оценка",
-                        connector.name(),
-                        direction.title()
-                    ));
-                    continue;
-                }
+            let item = MismatchItem {
+                title: format!("Несоответствие профилю · {}", direction.title()),
+                detail: format!(
+                    "Модель отмечает нехватку в профиле команды: {}.",
+                    missing.join(", ")
+                ),
+                missing_skills: missing,
+                citations: vec![make_citation(block)],
             };
-            if !answer.hours.is_finite() || answer.hours <= 0.0 {
-                warnings.push(format!(
-                    "Модель [{}/{}]: вернула 0 часов при наличии требований; использована базовая оценка",
-                    connector.name(),
+            if !mismatches.iter().any(|existing| {
+                existing.title.eq_ignore_ascii_case(&item.title)
+                    && existing.missing_skills == item.missing_skills
+            }) {
+                mismatches.push(item);
+            }
+        }
+
+        for risk in answer_risks {
+            let mut citations: Vec<Citation> = Vec::new();
+            for block_id in risk.block_ids {
+                if let Some(block) = document.blocks.iter().find(|block| block.id == block_id)
+                    && !citations
+                        .iter()
+                        .any(|citation: &Citation| citation.block_id == block_id)
+                {
+                    citations.push(make_citation(block));
+                }
+            }
+            if citations.is_empty() {
+                return Err(format!(
+                    "Модель [{}]: риск без корректной ссылки на блок ТЗ",
                     direction.title()
                 ));
-                continue;
             }
-            used_llm = true;
-            llm_overrides.insert(
-                direction,
-                LlmDirectionOverride {
-                    hours: answer.hours.clamp(0.0, 100_000.0),
-                    confidence: clamp_confidence(answer.confidence),
-                    rationale: if answer.rationale.trim().is_empty() {
-                        "Оценка получена от LLM".to_string()
-                    } else {
-                        truncate_chars(answer.rationale.trim(), 500)
-                    },
-                },
-            );
-            for item in answer.estimates {
-                if let Some(index) = relevant
-                    .iter()
-                    .copied()
-                    .find(|&i| estimates[i].block_id == item.block_id)
-                    && item.hours.is_finite()
-                    && item.hours > 0.0
-                {
-                    let estimate = &mut estimates[index];
-                    estimate.hours = round_half(item.hours.clamp(0.5, 10_000.0));
-                    estimate.confidence = clamp_confidence(item.confidence);
-                }
-            }
-            for mismatch in answer.mismatches {
-                let Some(block) = document
-                    .blocks
-                    .iter()
-                    .find(|block| block.id == mismatch.block_id)
-                else {
-                    continue;
-                };
-                let missing: Vec<String> = mismatch
-                    .missing
-                    .into_iter()
-                    .map(|value| truncate_chars(value.trim(), 80))
-                    .filter(|value| !value.is_empty())
-                    .take(8)
-                    .collect();
-                if missing.is_empty() {
-                    continue;
-                }
-                llm_mismatches.push(MismatchItem {
-                    title: format!("Несоответствие профилю · {}", direction.title()),
-                    detail: format!("LLM отмечает нехватку в профиле: {}.", missing.join(", ")),
-                    missing_skills: missing,
-                    citations: vec![make_citation(block)],
-                });
-            }
-            for risk in answer.risks {
-                let mut citations = Vec::new();
-                for block_id in risk.block_ids {
-                    if let Some(block) = document.blocks.iter().find(|block| block.id == block_id)
-                        && !citations
-                            .iter()
-                            .any(|citation: &Citation| citation.block_id == block_id)
-                    {
-                        citations.push(make_citation(block));
-                    }
-                }
-                if citations.is_empty() {
-                    warnings.push(format!(
-                        "LLM [{}]: риск без корректной ссылки на блок пропущен ({})",
-                        direction.title(),
-                        truncate_chars(risk.title.trim(), 80)
-                    ));
-                    continue;
-                }
-                let title = if risk.title.trim().is_empty() {
-                    "Риск, отмеченный LLM".to_string()
-                } else {
-                    truncate_chars(risk.title.trim(), 120)
-                };
-                llm_risks.push(RiskItem {
-                    title,
-                    detail: truncate_chars(risk.detail.trim(), 700),
-                    severity: parse_severity(&risk.severity),
-                    citations,
-                });
-            }
-        }
-    }
-
-    let mut risks = heuristic_risks(document, &requirements, &estimates);
-    for risk in llm_risks {
-        if !risks
-            .iter()
-            .any(|existing| existing.title.eq_ignore_ascii_case(&risk.title))
-        {
-            risks.push(risk);
-        }
-    }
-    let mut mismatches = heuristic_mismatches(members, &profile_lower, &estimates);
-    for mismatch in llm_mismatches {
-        if !mismatches.iter().any(|existing| {
-            existing.title.eq_ignore_ascii_case(&mismatch.title)
-                && existing.missing_skills == mismatch.missing_skills
-        }) {
-            mismatches.push(mismatch);
-        }
-    }
-
-    let mut directions = Vec::with_capacity(Direction::ALL.len());
-    for direction in Direction::ALL {
-        let items: Vec<&RequirementEstimate> = estimates
-            .iter()
-            .filter(|estimate| estimate.direction == direction)
-            .collect();
-        let count = items.len();
-        let heuristic_sum: f32 = items.iter().map(|item| item.hours).sum();
-        let weighted_confidence = if count == 0 {
-            0.0
-        } else {
-            let weight: f32 = items.iter().map(|item| item.hours.max(0.5)).sum();
-            items
+            let title = if risk.title.trim().is_empty() {
+                "Риск, отмеченный моделью".to_string()
+            } else {
+                truncate_chars(risk.title.trim(), 120)
+            };
+            let item = RiskItem {
+                title,
+                detail: truncate_chars(risk.detail.trim(), 700),
+                severity: parse_severity(&risk.severity),
+                citations,
+            };
+            if !risks
                 .iter()
-                .map(|item| item.confidence * item.hours.max(0.5))
-                .sum::<f32>()
-                / weight.max(0.01)
-        };
-        let (hours, confidence, rationale) = match llm_overrides.get(&direction) {
-            Some(over) => (
-                round_half(over.hours),
-                over.confidence,
-                over.rationale.clone(),
-            ),
-            None if count == 0 => (0.0, 0.0, "Нет требований по этому направлению".to_string()),
-            None => (
-                round_half(heuristic_sum),
-                weighted_confidence,
-                format!("Эвристика: {count} треб., сложность и объём учтены по ключевым словам"),
-            ),
-        };
+                .any(|existing| existing.title.eq_ignore_ascii_case(&item.title))
+            {
+                risks.push(item);
+            }
+        }
+
+        let count = dir_features.len();
+        requirements.extend(dir_features);
         directions.push(DirectionEstimate {
             direction,
             hours,
@@ -312,16 +246,20 @@ pub fn analyze_with_connector(
         });
     }
 
+    for (index, requirement) in requirements.iter_mut().enumerate() {
+        requirement.id = format!("R-{:03}", index + 1);
+    }
+
     let total_hours = round1(directions.iter().map(|item| item.hours).sum::<f32>());
-    let confidence = if total_hours > 0.0 {
-        directions
-            .iter()
-            .map(|item| item.confidence * item.hours)
-            .sum::<f32>()
-            / total_hours
-    } else {
-        0.0
-    };
+    if total_hours <= 0.0 {
+        return Err("Модель не оценила трудозатраты (0 часов)".to_string());
+    }
+
+    let confidence = directions
+        .iter()
+        .map(|item| item.confidence * item.hours)
+        .sum::<f32>()
+        / total_hours;
     let content_blocks = document
         .blocks
         .iter()
@@ -329,10 +267,16 @@ pub fn analyze_with_connector(
             !matches!(block.kind, crate::model::BlockKind::Heading) && !block.text.trim().is_empty()
         })
         .count();
+    let mut assessed_blocks: Vec<usize> = Vec::new();
+    for requirement in &requirements {
+        if !assessed_blocks.contains(&requirement.block_id) {
+            assessed_blocks.push(requirement.block_id);
+        }
+    }
     let coverage = if content_blocks == 0 {
         0.0
     } else {
-        ((estimates.len() as f32 / content_blocks as f32).min(1.0) * 100.0).round() / 100.0
+        ((assessed_blocks.len() as f32 / content_blocks as f32).min(1.0) * 100.0).round() / 100.0
     };
 
     let mut risk_score = 0.0f32;
@@ -350,47 +294,34 @@ pub fn analyze_with_connector(
     let risk_score = (risk_score.clamp(0.0, 0.9) * 100.0).round() / 100.0;
 
     let team_factor = if members.is_empty() { 0.7 } else { 1.0 };
-    let probability = if estimates.is_empty() {
-        0.0
-    } else {
-        ((coverage * (0.35 + 0.65 * confidence) * (1.0 - risk_score) * team_factor).clamp(0.0, 1.0)
-            * 1000.0)
-            .round()
-            / 1000.0
-    };
+    let probability = ((coverage * (0.35 + 0.65 * confidence) * (1.0 - risk_score) * team_factor)
+        .clamp(0.0, 1.0)
+        * 1000.0)
+        .round()
+        / 1000.0;
 
-    let summary = if estimates.is_empty() {
-        "В документе не выделено требований: анализ часов и выполнимости невозможен.".to_string()
-    } else {
-        format!(
-            "Оценка: {:.1} ч, вероятность выполнения {:.0}%, уверенность {:.0}%, покрытие {:.0}%. \
-             Рисков: {}, несоответствий профилю: {}.",
-            total_hours,
-            probability * 100.0,
-            confidence * 100.0,
-            coverage * 100.0,
-            risks.len(),
-            mismatches.len()
-        )
-    };
+    let summary = format!(
+        "Оценка: {:.1} ч, вероятность выполнения {:.0}%, уверенность {:.0}%, покрытие {:.0}%. \
+         Рисков: {}, несоответствий профилю: {}.",
+        total_hours,
+        probability * 100.0,
+        confidence * 100.0,
+        coverage * 100.0,
+        risks.len(),
+        mismatches.len()
+    );
 
     let probability_formula = format!(
         "вероятность = покрытие ({coverage:.2}) × (0.35 + 0.65 × уверенность ({confidence:.2})) \
          × (1 − риск ({risk_score:.2})) × командный коэффициент ({team_factor:.2}) = {probability:.3}"
     );
 
-    let provider_name = match (used_llm, connector) {
-        (true, Some(connector)) => connector.name().to_string(),
-        (false, Some(connector)) => format!("Резервная оценка ({} не ответил)", connector.name()),
-        (false, None) | (true, None) => "Модель не настроена".to_string(),
-    };
-
-    AnalysisReport {
+    Ok(AnalysisReport {
         document_id: document.id,
         document_name: document.name.clone(),
         generated_at: now_iso(),
-        provider: provider_name,
-        used_llm,
+        provider: connector.name().to_string(),
+        used_llm: true,
         summary,
         total_hours,
         probability,
@@ -399,10 +330,23 @@ pub fn analyze_with_connector(
         risk_score,
         probability_formula,
         directions,
-        requirements: estimates,
+        requirements,
         mismatches,
         risks,
-        warnings,
+        warnings: Vec::new(),
+    })
+}
+
+fn weighted_confidence(features: &[RequirementEstimate]) -> f32 {
+    let weight: f32 = features.iter().map(|item| item.hours.max(0.5)).sum();
+    if weight <= 0.0 {
+        0.0
+    } else {
+        features
+            .iter()
+            .map(|item| item.confidence * item.hours.max(0.5))
+            .sum::<f32>()
+            / weight
     }
 }
 
@@ -422,293 +366,11 @@ fn detect_direction(text: &str) -> (Direction, usize) {
     best
 }
 
-fn heuristic_hours(text: &str, matches: usize) -> (f32, f32) {
-    let lower = text.to_lowercase();
-    let words = lower.split_whitespace().count();
-    let mut hours = 4.0 + (words as f32 / 12.0).min(10.0);
-    let mut complexity = 0usize;
-    for keyword in COMPLEXITY_KEYWORDS {
-        if lower.contains(keyword) {
-            complexity += 1;
-        }
-    }
-    hours += complexity.min(5) as f32 * 4.0;
-    if matches >= 2 {
-        hours += 2.0;
-    }
-    if text.contains(';') || text.lines().count() > 1 {
-        hours += 1.5;
-    }
-    let modal = MODAL_WORDS.iter().any(|keyword| lower.contains(keyword));
-    let confidence = (0.45 + 0.05 * matches as f32 + if modal { 0.12 } else { 0.0 }).min(0.88);
-    (round_half(hours.clamp(2.0, 400.0)), confidence)
-}
-
-fn heuristic_risks(
-    document: &DocumentRecord,
-    requirements: &[Requirement],
-    estimates: &[RequirementEstimate],
-) -> Vec<RiskItem> {
-    let mut risks = Vec::new();
-
-    // Different deadlines / durations across requirements.
-    let mut deadlines: Vec<(f32, String, Citation)> = Vec::new();
-    for requirement in requirements {
-        for (days, raw) in extract_deadlines(&requirement.text) {
-            if !deadlines
-                .iter()
-                .any(|(known, _, _)| (*known - days).abs() < 0.01)
-            {
-                deadlines.push((days, raw, requirement.citation.clone()));
-            }
-        }
-    }
-    if deadlines.len() >= 2 {
-        deadlines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let min = deadlines[0].0;
-        let max = deadlines[deadlines.len() - 1].0;
-        let labels: Vec<String> = deadlines
-            .iter()
-            .map(|(days, raw, citation)| {
-                format!("{raw} (~{days:.0} дн., {})", citation.anchor_label())
-            })
-            .collect();
-        let citations: Vec<Citation> = deadlines
-            .iter()
-            .take(4)
-            .map(|(_, _, citation)| citation.clone())
-            .collect();
-        risks.push(RiskItem {
-            title: "Разные сроки в требованиях".to_string(),
-            detail: format!(
-                "В ТЗ встречаются разные сроки/длительности: {}. Проверьте, не противоречат ли они друг другу и относятся ли к разным этапам.",
-                labels.join("; ")
-            ),
-            severity: if max / min.max(0.5) >= 2.0 {
-                RiskSeverity::High
-            } else {
-                RiskSeverity::Medium
-            },
-            citations,
-        });
-    }
-
-    // «не более X» vs «не менее Y» within one heading and unit.
-    let mut bounds: BTreeMap<(String, String), Vec<Bound>> = BTreeMap::new();
-    for requirement in requirements {
-        for bound in extract_bounds(requirement) {
-            bounds
-                .entry((bound.heading.clone(), bound.unit.clone()))
-                .or_default()
-                .push(bound);
-        }
-    }
-    for ((heading, unit), group) in bounds {
-        let less = group.iter().filter(|bound| bound.less).min_by(|a, b| {
-            a.value
-                .partial_cmp(&b.value)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let greater = group.iter().filter(|bound| !bound.less).max_by(|a, b| {
-            a.value
-                .partial_cmp(&b.value)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if let (Some(less), Some(greater)) = (less, greater)
-            && less.value < greater.value
-        {
-            risks.push(RiskItem {
-                title: "Противоречивые числовые ограничения".to_string(),
-                detail: format!(
-                    "В разделе «{}» одновременно указано «не более {}» и «не менее {}» ({unit}). Условия несовместимы.",
-                    heading, less.raw, greater.raw
-                ),
-                severity: RiskSeverity::High,
-                citations: vec![less.citation.clone(), greater.citation.clone()],
-            });
-        }
-    }
-
-    // Missing measurable sections.
-    let lower = document.markdown.to_lowercase();
-    let first_citation = estimates.first().map(|item| item.citation.clone());
-    let mut add_missing = |title: &str, detail: &str, severity: RiskSeverity| {
-        risks.push(RiskItem {
-            title: title.to_string(),
-            detail: detail.to_string(),
-            severity,
-            citations: first_citation.iter().cloned().collect(),
-        });
-    };
-    if !any_phrase(
-        &lower,
-        &[
-            "приемк",
-            "приёмк",
-            "приемочн",
-            "приёмочн",
-            "критерии приемки",
-            "критерии приёмки",
-        ],
-    ) {
-        add_missing(
-            "Не описаны приёмочные критерии",
-            "В ТЗ не найдено критериев приёмки результата. Это создаёт риск споров при сдаче и увеличивает резерв часов.",
-            RiskSeverity::Medium,
-        );
-    }
-    if !any_phrase(&lower, &["тестир", "испытан", "qa", "контроль качества"])
-    {
-        add_missing(
-            "Не описан объём тестирования",
-            "В ТЗ отсутствуют требования к тестированию и контролю качества; оценка QA может быть занижена.",
-            RiskSeverity::Low,
-        );
-    } else if !estimates
-        .iter()
-        .any(|estimate| estimate.direction == Direction::Qa)
-    {
-        add_missing(
-            "Тестирование упомянуто без отдельных требований",
-            "В документе есть слова о тестировании, но не выделено требований для оценки QA-направления.",
-            RiskSeverity::Low,
-        );
-    }
-    if !any_phrase(
-        &lower,
-        &["безопасн", "защит", "шифрован", "разграничен", "доступ"],
-    ) {
-        add_missing(
-            "Не описаны требования безопасности",
-            "В ТЗ не найдено требований к защите данных и разграничению доступа. Проверьте это до фиксации оценки.",
-            RiskSeverity::Medium,
-        );
-    }
-    if !any_phrase(
-        &lower,
-        &[
-            "производительн",
-            "нагрузк",
-            "отклик",
-            "sla",
-            "доступност",
-            "99,",
-            "99.",
-            "rps",
-        ],
-    ) {
-        add_missing(
-            "Нет измеримых требований к производительности",
-            "Не указаны нагрузка, время отклика или доступность. Без них нельзя подтвердить выполнимость контракта.",
-            RiskSeverity::Low,
-        );
-    }
-
-    risks
-}
-
-fn heuristic_mismatches(
-    members: &[TeamMember],
-    profile_lower: &str,
-    estimates: &[RequirementEstimate],
-) -> Vec<MismatchItem> {
-    let mut mismatches = Vec::new();
-    for direction in Direction::ALL {
-        let items: Vec<&RequirementEstimate> = estimates
-            .iter()
-            .filter(|estimate| estimate.direction == direction)
-            .collect();
-        if items.is_empty() {
-            continue;
-        }
-        let first_citation = items[0].citation.clone();
-        let required_text = items
-            .iter()
-            .map(|item| item.text.to_lowercase())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let missing: Vec<String> = {
-            let mut missing = Vec::new();
-            for keyword in direction.profile_keywords() {
-                let keyword = keyword.trim();
-                if mention(&required_text, keyword) && !mention(profile_lower, keyword) {
-                    let label = keyword.to_lowercase();
-                    if !missing.contains(&label) {
-                        missing.push(label);
-                    }
-                }
-                if missing.len() >= 6 {
-                    break;
-                }
-            }
-            missing
-        };
-
-        if members.is_empty() {
-            let citations = vec![first_citation];
-            mismatches.push(MismatchItem {
-                title: format!("Профиль команды не заполнен · {}", direction.title()),
-                detail: format!(
-                    "Для направления «{}» не указаны сотрудники. Добавьте должности и описание стека/опыта в профиль команды.",
-                    direction.title()
-                ),
-                missing_skills: missing,
-                citations,
-            });
-            continue;
-        }
-
-        let has_role = members.iter().any(|member| {
-            let text = format!("{} {}", member.role, member.stack).to_lowercase();
-            direction
-                .profile_keywords()
-                .iter()
-                .any(|keyword| mention(&text, keyword))
-        });
-        if !has_role {
-            let mut skills = missing;
-            if skills.is_empty() {
-                skills.push("профильный специалист".to_string());
-            }
-            mismatches.push(MismatchItem {
-                title: format!("В команде не заявлена роль · {}", direction.title()),
-                detail: format!(
-                    "В профиле команды нет специалиста, закрывающего направление «{}».",
-                    direction.title()
-                ),
-                missing_skills: skills,
-                citations: vec![first_citation],
-            });
-        } else if !missing.is_empty() {
-            let citation = items
-                .iter()
-                .find(|item| {
-                    let lower = item.text.to_lowercase();
-                    missing.iter().any(|skill| mention(&lower, skill))
-                })
-                .map(|item| item.citation.clone())
-                .unwrap_or(first_citation);
-            mismatches.push(MismatchItem {
-                title: format!("Профиль не покрывает стек · {}", direction.title()),
-                detail: format!(
-                    "В требованиях направления «{}» упомянуты технологии/компетенции, которых нет в описании профиля: {}.",
-                    direction.title(),
-                    missing.join(", ")
-                ),
-                missing_skills: missing,
-                citations: vec![citation],
-            });
-        }
-    }
-    mismatches
-}
-
 fn build_direction_user_prompt(
     document: &DocumentRecord,
     direction: Direction,
     members: &[TeamMember],
-    _requirements: &[Requirement],
-    estimates: &[RequirementEstimate],
+    candidates: &[Requirement],
     relevant: &[usize],
 ) -> String {
     let profile = if members.is_empty() {
@@ -722,19 +384,20 @@ fn build_direction_user_prompt(
     };
     let mut blocks = String::new();
     for index in relevant {
-        let estimate = &estimates[*index];
+        let requirement = &candidates[*index];
         blocks.push_str(&format!(
-            "[block_id={} | {} | {} | {}]\n{}\n\n",
-            estimate.block_id,
-            estimate.citation.anchor_label(),
-            estimate.id,
-            direction.title(),
-            truncate_chars(&estimate.text, 900)
+            "[block_id={} | {} | требование {}]\n{}\n\n",
+            requirement.block_id,
+            requirement.citation.anchor_label(),
+            index + 1,
+            truncate_chars(&requirement.text, 1200)
         ));
     }
     format!(
         "Документ: {}\nНаправление: {}\n\nПрофиль команды:\n{}\n\nТребования и блоки для оценки:\n{}\n\
-         Оцени только направление «{}» и верни JSON по заданной схеме.",
+         Оцени только направление «{}» и верни JSON по заданной схеме. В estimates перечисли все фичи, \
+         которые ты оценил, с их block_id и часами; если требований по направлению нет — верни hours: 0 \
+         и пустые массивы.",
         document.name,
         direction.title(),
         profile,
@@ -787,115 +450,9 @@ struct LlmRisk {
     severity: String,
 }
 
-struct LlmDirectionOverride {
-    hours: f32,
-    confidence: f32,
-    rationale: String,
-}
-
 fn parse_direction_answer(raw: &str) -> Result<LlmDirectionAnswer, String> {
     let value: Value = extract_json_object(raw)?;
     serde_json::from_value(value).map_err(|error| format!("схема ответа: {error}"))
-}
-
-struct Bound {
-    less: bool,
-    value: f32,
-    raw: String,
-    unit: String,
-    heading: String,
-    citation: Citation,
-}
-
-fn extract_bounds(requirement: &Requirement) -> Vec<Bound> {
-    let lower = requirement.text.to_lowercase();
-    let mut result = Vec::new();
-    for (marker, less) in [("не более", true), ("не менее", false)] {
-        let mut offset = 0usize;
-        while let Some(position) = lower[offset..].find(marker) {
-            let start = offset + position + marker.len();
-            offset = start;
-            let tail = &lower[start..];
-            let words: Vec<&str> = tail.split_whitespace().take(3).collect();
-            if words.len() < 2 {
-                continue;
-            }
-            let number_token =
-                words[0].trim_matches(|ch: char| !ch.is_ascii_digit() && ch != ',' && ch != '.');
-            let value = number_token.replace(',', ".").parse::<f32>().ok();
-            let unit_raw = words[1].trim_matches(|ch: char| !ch.is_alphabetic());
-            if let Some(value) = value
-                && value.is_finite()
-                && value > 0.0
-                && unit_raw.chars().count() >= 2
-            {
-                result.push(Bound {
-                    less,
-                    value,
-                    raw: format!("{} {}", words[0], unit_raw),
-                    unit: unit_raw.to_string(),
-                    heading: requirement.heading_path.join(" / "),
-                    citation: requirement.citation.clone(),
-                });
-            }
-        }
-    }
-    result
-}
-
-fn extract_deadlines(text: &str) -> Vec<(f32, String)> {
-    let lower = text.to_lowercase();
-    if !any_phrase(
-        &lower,
-        &[
-            "срок",
-            "этап",
-            "выполн",
-            "реализ",
-            "постав",
-            "запуск",
-            "готовност",
-            "не позднее",
-            "не более",
-        ],
-    ) {
-        return Vec::new();
-    }
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    let mut result = Vec::new();
-    for index in 0..words.len() {
-        let token =
-            words[index].trim_matches(|ch: char| !ch.is_ascii_digit() && ch != ',' && ch != '.');
-        let Some(number) = token.parse::<f32>().ok().filter(|value| *value > 0.0) else {
-            continue;
-        };
-        let next = words.get(index + 1).copied().unwrap_or("");
-        let unit = next.trim_matches(|ch: char| !ch.is_alphabetic());
-        let days = if unit.starts_with("дн") || unit.starts_with("день") || unit.starts_with("дня")
-        {
-            number
-        } else if unit.starts_with("недел") {
-            number * 7.0
-        } else if unit.starts_with("месяц") {
-            number * 30.0
-        } else if unit.starts_with("час") {
-            number / 24.0
-        } else {
-            continue;
-        };
-        if result
-            .iter()
-            .any(|(known, _): &(f32, String)| (*known - days).abs() < 0.01)
-        {
-            continue;
-        }
-        result.push((days, format!("{} {}", words[index], unit)));
-    }
-    result
-}
-
-fn any_phrase(haystack: &str, phrases: &[&str]) -> bool {
-    phrases.iter().any(|phrase| haystack.contains(phrase))
 }
 
 fn parse_severity(value: &str) -> RiskSeverity {
@@ -939,7 +496,7 @@ fn round1(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, BlockKind, Citation, ConnectorSettings, DocumentRecord, TeamMember};
+    use crate::model::{Block, BlockKind, Citation, ConnectorSettings, LlmProvider};
     use std::sync::Mutex;
 
     fn document() -> DocumentRecord {
@@ -967,14 +524,6 @@ mod tests {
         }
     }
 
-    fn settings() -> ConnectorSettings {
-        ConnectorSettings::default()
-    }
-
-    fn baseline(document: &DocumentRecord, members: &[TeamMember]) -> AnalysisReport {
-        analyze_with_connector(document, members, &settings(), None)
-    }
-
     fn members() -> Vec<TeamMember> {
         vec![
             TeamMember {
@@ -990,103 +539,16 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn baseline_analysis_produces_bounded_estimate_with_citations() {
-        let report = baseline(&document(), &members());
-        assert!(!report.used_llm);
-        assert!(report.total_hours > 0.0);
-        assert!(!report.requirements.is_empty());
-        assert!(report.probability >= 0.04 && report.probability <= 1.0);
-        assert!(!report.directions.is_empty());
-        assert!(
-            report
-                .directions
-                .iter()
-                .any(|direction| direction.direction == Direction::Backend && direction.hours > 0.0)
-        );
-        assert!(report.requirements.iter().all(|estimate| {
-            estimate.citation.line_start >= 1 && !estimate.citation.quote.is_empty()
-        }));
-        assert!(report.risks.iter().any(|risk| risk.title.contains("сроки")));
-        assert!(report.probability_formula.contains("покрытие"));
-    }
-
-    #[test]
-    fn empty_team_profile_is_reported_as_mismatch() {
-        let report = baseline(&document(), &[]);
-        assert!(!report.mismatches.is_empty());
-        assert!(
-            report
-                .mismatches
-                .iter()
-                .any(|item| item.title.contains("не заполнен"))
-        );
-        assert!(report.probability < baseline(&document(), &members()).probability);
-    }
-
-    #[test]
-    fn missing_profile_stack_is_reported() {
-        let team = vec![TeamMember {
-            id: 1,
-            role: "Менеджер проектов".to_string(),
-            stack: "Jira, переговоры".to_string(),
-        }];
-        let report = baseline(&document(), &team);
-        assert!(
-            report
-                .mismatches
-                .iter()
-                .any(|item| item.title.contains("не заявлена роль"))
-        );
-    }
-
-    #[test]
-    fn detects_conflicting_numeric_constraints() {
-        let mut doc = document();
-        doc.blocks.push(Block {
-            id: 99,
-            kind: BlockKind::ListItem,
-            heading_path: vec!["Требования к системе".to_string()],
-            text: "Размер файла не более 5 МБ.".to_string(),
-            line_start: 20,
-            line_end: 20,
-            page: None,
-        });
-        doc.blocks.push(Block {
-            id: 100,
-            kind: BlockKind::ListItem,
-            heading_path: vec!["Требования к системе".to_string()],
-            text: "Размер файла не менее 10 МБ.".to_string(),
-            line_start: 21,
-            line_end: 21,
-            page: None,
-        });
-        doc.markdown
-            .push_str("\n- Размер файла не более 5 МБ.\n- Размер файла не менее 10 МБ.\n");
-        let requirements = extract_requirements(&doc);
-        let estimates: Vec<RequirementEstimate> = requirements
-            .iter()
-            .enumerate()
-            .map(|(index, requirement)| RequirementEstimate {
-                id: format!("R-{:03}", index + 1),
-                block_id: requirement.block_id,
-                text: requirement.text.clone(),
-                direction: Direction::Backend,
-                hours: 4.0,
-                confidence: 0.6,
-                citation: requirement.citation.clone(),
-            })
-            .collect();
-        let risks = heuristic_risks(&doc, &requirements, &estimates);
-        assert!(
-            risks
-                .iter()
-                .any(|risk| risk.title.contains("числовые ограничения"))
-        );
-    }
-
     struct MockConnector {
         calls: Mutex<Vec<String>>,
+    }
+
+    impl MockConnector {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl LlmConnector for MockConnector {
@@ -1103,20 +565,26 @@ mod tests {
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(0);
             Ok(format!(
-                "```json\n{{\"hours\": 24, \"confidence\": 0.8, \"rationale\": \"Mock оценка\", \"estimates\": [{{\"block_id\": {block_id}, \"hours\": 10, \"confidence\": 0.85}}], \"mismatches\": [], \"risks\": [{{\"block_ids\": [{block_id}], \"title\": \"Mock риск\", \"detail\": \"Проверить интеграцию\", \"severity\": \"medium\"}}]}}\n```"
+                "```json\n{{\"hours\": 24, \"confidence\": 0.8, \"rationale\": \"Mock оценка\", \"estimates\": [{{\"block_id\": {block_id}, \"hours\": 10, \"confidence\": 0.85}}], \"mismatches\": [{{\"block_id\": {block_id}, \"missing\": [\"Kubernetes\"]}}], \"risks\": [{{\"block_ids\": [{block_id}], \"title\": \"Mock риск\", \"detail\": \"Проверить интеграцию\", \"severity\": \"high\"}}]}}\n```"
             ))
         }
     }
 
     #[test]
-    fn mock_llm_overrides_hours_and_adds_risk_with_citation() {
-        let mock = MockConnector {
-            calls: Mutex::new(Vec::new()),
-        };
-        let report = analyze_with_connector(&document(), &members(), &settings(), Some(&mock));
+    fn llm_analysis_produces_directions_features_risks_and_mismatches() {
+        let mock = MockConnector::new();
+        let report = analyze_with_connector(&document(), &members(), &mock).expect("analysis");
         assert!(report.used_llm);
         assert_eq!(report.provider, "Mock LLM");
+        assert!(report.warnings.is_empty());
         assert!(!mock.calls.lock().unwrap().is_empty());
+        assert!(report.total_hours > 0.0);
+        assert!(report.probability >= 0.0 && report.probability <= 1.0);
+        assert!(report.probability_formula.contains("покрытие"));
+        assert!(!report.requirements.is_empty());
+        assert!(report.requirements.iter().all(|item| {
+            item.id.starts_with('R') && item.citation.line_start >= 1 && item.hours > 0.0
+        }));
         assert!(
             report
                 .directions
@@ -1128,12 +596,16 @@ mod tests {
             .iter()
             .find(|risk| risk.title == "Mock риск")
             .expect("mock risk");
+        assert_eq!(risk.severity, RiskSeverity::High);
         assert_eq!(risk.citations.len(), 1);
         assert!(risk.citations[0].line_start >= 1);
+        assert!(report.mismatches.iter().any(|item| {
+            item.missing_skills == vec!["Kubernetes".to_string()] && item.citations.len() == 1
+        }));
     }
 
     #[test]
-    fn broken_llm_falls_back_to_heuristic_with_warning() {
+    fn model_error_fails_analysis_without_fallback_report() {
         struct Broken;
         impl LlmConnector for Broken {
             fn name(&self) -> &'static str {
@@ -1143,37 +615,114 @@ mod tests {
                 Err("сеть недоступна".to_string())
             }
         }
-        let report = analyze_with_connector(&document(), &members(), &settings(), Some(&Broken));
-        assert!(!report.used_llm);
-        assert!(report.total_hours > 0.0);
+        let error = analyze_with_connector(&document(), &members(), &Broken).unwrap_err();
         assert!(
-            report
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("сеть недоступна"))
+            error.contains("сеть недоступна"),
+            "unexpected error: {error}"
+        );
+        assert!(!error.contains("базовая оценка"));
+    }
+
+    #[test]
+    fn invalid_json_fails_analysis() {
+        struct Invalid;
+        impl LlmConnector for Invalid {
+            fn name(&self) -> &'static str {
+                "Invalid LLM"
+            }
+            fn complete(&self, _: &str, _: &str) -> Result<String, String> {
+                Ok("не json".to_string())
+            }
+        }
+        let error = analyze_with_connector(&document(), &members(), &Invalid).unwrap_err();
+        assert!(
+            error.contains("некорректный ответ"),
+            "unexpected error: {error}"
         );
     }
 
     #[test]
-    fn deadline_parser_normalizes_units() {
-        let days = extract_deadlines("Срок реализации — 4 недели, запуск не позднее 60 дней.");
-        assert!(days.iter().any(|(value, _)| (*value - 28.0).abs() < 0.01));
-        assert!(days.iter().any(|(value, _)| (*value - 60.0).abs() < 0.01));
+    fn hours_without_feature_estimates_fails_analysis() {
+        struct EmptyFeatures;
+        impl LlmConnector for EmptyFeatures {
+            fn name(&self) -> &'static str {
+                "Empty features LLM"
+            }
+            fn complete(&self, _: &str, _: &str) -> Result<String, String> {
+                Ok(r#"{"hours": 12, "confidence": 0.7, "estimates": [], "mismatches": [], "risks": []}"#.to_string())
+            }
+        }
+        let error = analyze_with_connector(&document(), &members(), &EmptyFeatures).unwrap_err();
+        assert!(
+            error.contains("без списка фич"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn risk_without_valid_citation_fails_analysis() {
+        struct RiskWithoutBlock;
+        impl LlmConnector for RiskWithoutBlock {
+            fn name(&self) -> &'static str {
+                "Risk LLM"
+            }
+            fn complete(&self, _: &str, user: &str) -> Result<String, String> {
+                let block_id = user
+                    .split("block_id=")
+                    .nth(1)
+                    .and_then(|rest| rest.split(' ').next())
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                Ok(format!(
+                    r#"{{"hours": 8, "confidence": 0.6, "estimates": [{{"block_id": {block_id}, "hours": 8, "confidence": 0.6}}], "risks": [{{"block_ids": [999999], "title": "x", "detail": "y", "severity": "high"}}]}}"#
+                ))
+            }
+        }
+        let error = analyze_with_connector(&document(), &members(), &RiskWithoutBlock).unwrap_err();
+        assert!(
+            error.contains("без корректной ссылки"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn missing_contractor_key_fails_before_analysis() {
+        let settings = ConnectorSettings {
+            provider: LlmProvider::OpenAi,
+            openai_base_url: "https://api.openai.com/v1".to_string(),
+            openai_api_key: String::new(),
+            ..ConnectorSettings::default()
+        };
+        let error = analyze(&document(), &members(), &settings).unwrap_err();
+        assert!(error.contains("API-ключ"), "unexpected error: {error}");
     }
 
     #[test]
     fn report_serialization_roundtrip() {
-        let report = baseline(&document(), &members());
+        let mock = MockConnector::new();
+        let report = analyze_with_connector(&document(), &members(), &mock).expect("analysis");
         let json = serde_json::to_string(&report).unwrap();
         let restored: AnalysisReport = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.total_hours, report.total_hours);
         assert_eq!(restored.risks.len(), report.risks.len());
-        let _ = Citation {
-            block_id: 0,
-            line_start: 1,
-            line_end: 1,
-            page: None,
-            quote: String::new(),
-        };
+        assert_eq!(restored.requirements.len(), report.requirements.len());
+        let _ = (
+            Block {
+                id: 0,
+                kind: BlockKind::Paragraph,
+                heading_path: Vec::new(),
+                text: String::new(),
+                line_start: 1,
+                line_end: 1,
+                page: None,
+            },
+            Citation {
+                block_id: 0,
+                line_start: 1,
+                line_end: 1,
+                page: None,
+                quote: String::new(),
+            },
+        );
     }
 }
