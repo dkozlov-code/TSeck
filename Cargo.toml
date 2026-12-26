@@ -1,0 +1,49 @@
+[package]
+name = "tseck"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "TSeck — локальный аудитор технических заданий"
+publish = false
+
+[dependencies]
+# GPUI is pre-1.0: keep the direct dependencies pinned and upgrade them
+# deliberately (Cargo.lock pins the whole tree).
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = [
+    "font-kit",
+    "wayland",
+    "x11",
+    # macOS: compile Metal shaders at runtime, so Xcode's optional Metal
+    # Toolchain component is not required for local native builds.
+    "runtime_shaders",
+] }
+
+# Document extraction (pure-Rust DOCX + PDF text layer; no ONNX models).
+docling = { version = "=2.117.3", default-features = false, features = ["pdf-text"] }
+# Report typesetting and PDF export, fully offline.
+typst = "=0.15.1"
+typst-layout = "=0.15.1"
+typst-pdf = "=0.15.1"
+typst-as-lib = "=0.18.1"
+typst-svg = "=0.15.1"
+# Local storage: team profile, documents, analysis history and settings.
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+# LLM connectors (OpenAI-compatible API URL, opencode, ChatGPT/codex).
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rust-stemmers = "1.2"
+time = { version = "0.3", features = ["formatting"] }
+
+[profile.dev]
+# Tests and local debug builds do not need DWARF: debug=0 keeps linking of
+# the Docling + Typst + GPUI graph within modest Docker/CI memory limits.
+debug = 0
+
+[profile.test]
+debug = 0
+
+[profile.release]
+strip = "symbols"

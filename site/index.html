@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TSeck — аудитор технических заданий</title>
+  <meta name="description" content="TSeck отделяет описание существующей системы от работ исполнителя, оценивает сроки, риски и вероятность выполнения ТЗ и собирает аккуратный PDF для печати.">
+  <meta name="theme-color" content="#080b10">
+  <meta property="og:title" content="TSeck — аудитор технических заданий">
+  <meta property="og:description" content="Понять ТЗ. Увидеть объём. Защитить сроки.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://dkozlov-code.github.io/TSeck/assets/og-image.png">
+  <link rel="icon" type="image/png" href="assets/favicon.png">
+  <script>document.documentElement.classList.add("js");setTimeout(function(){if(!window.__tseckInit)document.documentElement.classList.remove("js");},1200);</script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <svg class="svg-sprite" aria-hidden="true">
+    <symbol id="i-separate" viewBox="0 0 24 24"><path d="M4 7h10M4 12h16M4 17h7"/><path d="m17 4 3 3-3 3"/><path d="m16 13 3 3-3 3"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 19V5"/><path d="M4 19h16"/><rect x="7" y="11" width="3" height="5" rx="0.7"/><rect x="12" y="7" width="3" height="9" rx="0.7"/><rect x="17" y="9" width="3" height="7" rx="0.7"/></symbol>
+    <symbol id="i-risk" viewBox="0 0 24 24"><path d="M12 3 3.5 19h17L12 3Z"/><path d="M12 9v5"/><path d="M12 17h.01"/></symbol>
+    <symbol id="i-quote" viewBox="0 0 24 24"><path d="M10 11H5a1 1 0 0 1-1-1V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v7a4 4 0 0 1-4 4"/><path d="M20 11h-5a1 1 0 0 1-1-1V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v7a4 4 0 0 1-4 4"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></symbol>
+    <symbol id="i-pdf" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 18v-6"/><path d="m9 15 3 3 3-3"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 14 4-4"/><path d="M12 18h.01"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14v3"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.9 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.56-1.11-4.56-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02A9.6 9.6 0 0 1 12 6.8c.85 0 1.7.11 2.5.34 1.9-1.29 2.74-1.02 2.74-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85V21c0 .27.18.58.69.48A10 10 0 0 0 12 2Z"/></symbol>
+    <symbol id="i-apple" viewBox="0 0 24 24"><path d="M16.6 12.6c0-2.2 1.8-3.3 1.9-3.4-1-1.5-2.6-1.7-3.2-1.7-1.4-.1-2.7.8-3.4.8-.7 0-1.8-.8-3-.8-1.5 0-3 .9-3.8 2.3-1.6 2.8-.4 6.9 1.2 9.2.8 1.1 1.7 2.3 2.9 2.2 1.2 0 1.6-.7 3-.7 1.4 0 1.8.7 3 .7 1.2 0 2-1.1 2.8-2.2.9-1.3 1.2-2.5 1.2-2.6-.1 0-2.6-1-2.6-3.8ZM14.4 5.8c.6-.8 1.1-1.8 1-2.8-1 0-2.2.7-2.9 1.5-.6.7-1.1 1.8-1 2.8 1.1.1 2.2-.6 2.9-1.5Z"/></symbol>
+    <symbol id="i-windows" viewBox="0 0 24 24"><path d="M3 5.5 10.5 4v7.1H3V5.5Zm0 6.9h7.5V20L3 18.5v-6.1Zm8.8-8.7L21 2v9.1h-9.2V3.7Zm0 9.5H21V22l-9.2-1.4v-7.4Z"/></symbol>
+    <symbol id="i-linux" viewBox="0 0 24 24"><path d="M12 3c-2.3 0-3.6 1.8-3.6 4.3 0 1.2.2 2 .2 2.8-.2 1.2-2.2 2.8-3 5.2-.5 1.5-.2 2.5.6 2.9.8.4 1.6-.1 2.2-.7.8.5 1.9.8 3.6.8s2.8-.3 3.6-.8c.6.6 1.4 1.1 2.2.7.8-.4 1.1-1.4.6-2.9-.8-2.4-2.8-4-3-5.2 0-.8.2-1.6.2-2.8C15.6 4.8 14.3 3 12 3Z"/><circle cx="10.2" cy="8" r=".6"/><circle cx="13.8" cy="8" r=".6"/><path d="M10.5 11.2c.4.5.9.7 1.5.7s1.1-.2 1.5-.7"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z"/><path d="m19 16 .7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z"/></symbol>
+  </svg>
+
+  <header class="site-header" id="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="TSeck — на главную">
+        <span class="brand-logo">T</span>
+        <span class="brand-name">TSeck</span>
+        <span class="brand-version">v1.0.0</span>
+      </a>
+      <nav class="nav" id="nav" aria-label="Основная навигация">
+        <a href="#problem">Задача</a>
+        <a href="#features">Возможности</a>
+        <a href="#showcase">Интерфейс</a>
+        <a href="#how">Как работает</a>
+        <a href="#faq">Вопросы</a>
+      </nav>
+      <div class="header-actions">
+        <a class="icon-link" href="https://github.com/dkozlov-code/TSeck" target="_blank" rel="noopener" aria-label="TSeck на GitHub">
+          <svg class="icon"><use href="#i-github"/></svg>
+        </a>
+        <a class="btn btn-small btn-primary" href="#download">Скачать</a>
+        <button class="menu-toggle" id="menu-toggle" aria-label="Открыть меню" aria-expanded="false">
+          <svg class="icon icon-menu"><use href="#i-menu"/></svg>
+          <svg class="icon icon-close"><use href="#i-close"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" id="top">
+      <div class="hero-glow hero-glow-a"></div>
+      <div class="hero-glow hero-glow-b"></div>
+      <div class="hero-grid-bg"></div>
+      <div class="container hero-layout">
+        <div class="hero-copy reveal">
+          <div class="eyebrow"><span class="pulse-dot"></span> локальный аудитор технических заданий</div>
+          <h1>ТЗ на модернизацию<br><span class="gradient-text">без тумана</span></h1>
+          <p class="lead">Большое описание существующей системы больше не превращается в фичи исполнителя. TSeck отделяет контекст от нового объёма, считает часы по направлениям, объясняет риски и вероятность, а затем собирает аккуратный PDF для печати.</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary btn-lg" href="#download">
+              <svg class="icon"><use href="#i-download"/></svg>
+              Скачать TSeck
+            </a>
+            <a class="btn btn-ghost btn-lg" href="#how">Как это работает <svg class="icon"><use href="#i-arrow"/></svg></a>
+          </div>
+          <ul class="hero-points">
+            <li><svg class="icon"><use href="#i-check"/></svg> Понимает, что уже работает, а что — задача исполнителя</li>
+            <li><svg class="icon"><use href="#i-check"/></svg> Показывает, откуда взялась каждая оценка и риск</li>
+            <li><svg class="icon"><use href="#i-check"/></svg> Работает локально с вашим документом и выбранной моделью</li>
+          </ul>
+        </div>
+
+        <div class="hero-visual reveal" style="--delay:120ms">
+          <div class="app-mock">
+            <div class="mock-titlebar">
+              <div class="mock-dots"><span></span><span></span><span></span></div>
+              <div class="mock-brand"><span class="mini-logo">T</span> TSeck</div>
+              <div class="mock-model"><span class="status-dot"></span> OpenCode CLI · deepseek-v4.1-flash</div>
+            </div>
+            <div class="mock-body">
+              <aside class="mock-sidebar" aria-hidden="true">
+                <span class="side-item active"></span><span class="side-item"></span><span class="side-item"></span><span class="side-item"></span>
+              </aside>
+              <div class="mock-main">
+                <div class="mock-head">
+                  <div>
+                    <div class="mock-title">Дашборд</div>
+                    <div class="mock-sub">Полная оценка, графики и список фич на одной странице</div>
+                  </div>
+                  <div class="mock-toolbar"><span class="mock-tool"><svg class="icon"><use href="#i-pdf"/></svg> PDF</span><span class="mock-tool"><svg class="icon"><use href="#i-chat"/></svg> Чат</span></div>
+                </div>
+                <div class="mock-scope">
+                  <div class="mock-scope-title"><span class="scope-check">✓</span> Разделы для анализа <span class="mock-muted">10 из 10</span></div>
+                  <div class="scope-pills"><span>Вступление</span><span>1 Общие сведения</span><span>2 Характеристики</span><span class="on">3 Модернизация</span><span>4 Документирование</span><span>7 Приёмка</span></div>
+                </div>
+                <div class="mock-kpis">
+                  <div class="mock-kpi">
+                    <div class="kpi-label">Трудозатраты</div>
+                    <div class="kpi-value">1&nbsp;399,0 ч</div>
+                    <div class="kpi-bar"><span style="--w:86%; --c:var(--mint)"></span></div>
+                    <div class="kpi-note">3 направл. · 63 фичи</div>
+                  </div>
+                  <div class="mock-kpi mock-kpi-prob">
+                    <div class="kpi-label">Вероятность</div>
+                    <div class="prob-row">
+                      <div class="ring">
+                        <svg viewBox="0 0 42 42"><circle class="ring-track" cx="21" cy="21" r="16"/><circle class="ring-value" cx="21" cy="21" r="16" pathLength="100"/></svg>
+                        <span>84%</span>
+                      </div>
+                      <div><b>высокая</b><div class="kpi-note">с учётом рисков<br>и уверенности</div></div>
+                    </div>
+                  </div>
+                  <div class="mock-kpi">
+                    <div class="kpi-label">Уверенность</div>
+                    <div class="kpi-value">81%</div>
+                    <div class="mini-progress"><span style="--w:81%"></span></div>
+                    <div class="kpi-row"><span>Покрытие объёма</span><b>52%</b></div>
+                    <div class="mini-progress dim"><span style="--w:52%"></span></div>
+                  </div>
+                </div>
+                <div class="mock-chart">
+                  <div class="mock-chart-head"><span>Часы по направлениям</span><span class="mock-muted">нажмите, чтобы раскрыть фичи</span></div>
+                  <div class="chart-row"><span class="dir-dot blue"></span><span class="dir-name">Frontend</span><div class="bar-track"><span class="bar-fill blue-fill" style="--w:70%"></span></div><b>530 ч</b><span class="mock-muted">9 фич</span></div>
+                  <div class="chart-row selected-row"><span class="dir-dot green"></span><span class="dir-name">Backend</span><div class="bar-track"><span class="bar-fill green-fill" style="--w:88%"></span></div><b>666 ч</b><span class="mock-muted">26 фич</span></div>
+                  <div class="feature-peek">
+                    <div><span class="feat-check">✓</span> Интеграция с ПП «1С: Свод АПК 3.0» <span class="feat-hours">72 ч</span></div>
+                    <div><span class="feat-check">✓</span> Реестр показателей и отраслевых терминов <span class="feat-hours">32 ч</span></div>
+                    <div><span class="feat-check">✓</span> Журнал изменений и версионность обмена <span class="feat-hours">16 ч</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="mock-chat-card">
+              <div class="mock-chat-head"><svg class="icon"><use href="#i-chat"/></svg> Чат по ТЗ <span class="chat-badge">анализ учтён</span></div>
+              <div class="mock-user-msg">Почему получилась такая оценка часов и рисков?</div>
+              <div class="mock-ai-msg">
+                <div class="ai-status"><span class="spinner"></span> Печатает ответ<span class="typing-dots"><i>.</i><i>.</i><i>.</i></span></div>
+                <p>В отчёте 1 399 ч, вероятность 84%. Основной объём — интеграция с 1С, сценарий проверки субсидий и адаптивный мобильный канал…</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section problem-section" id="problem">
+      <div class="container">
+        <div class="section-heading reveal">
+          <div class="eyebrow">Задача</div>
+          <h2>Сначала понять,<br>что действительно должен сделать исполнитель</h2>
+          <p>В ТЗ на модернизацию 80% текста могут описывать уже работающую систему. Обычная оценка «всего документа» принимает это описание за новые функции и уводит смету не туда.</p>
+        </div>
+        <div class="contrast-grid">
+          <article class="contrast-card contrast-bad reveal">
+            <div class="contrast-label"><span class="bad-dot"></span> Обычный анализ по всему ТЗ</div>
+            <h3>Красиво, но не про вашу работу</h3>
+            <ul class="cross-list">
+              <li>Оценивает существующие модули и глоссарий как новые фичи</li>
+              <li>Путает описание текущей системы с объёмом модернизации</li>
+              <li>Ставит «риск» на каждое недописанное уточнение</li>
+              <li>Обнуляет вероятность из-за количества замечаний</li>
+              <li>Отчёт с номерами строк, по которым нельзя перейти из PDF</li>
+            </ul>
+          </article>
+          <article class="contrast-card contrast-good reveal" style="--delay:120ms">
+            <div class="contrast-label"><span class="good-dot"></span> С TSeck</div>
+            <h3>Сначала границы, потом цифры</h3>
+            <ul class="check-list">
+              <li>Классифицирует все группы блоков: контекст / работы / обязанности</li>
+              <li>Ищет релевантные фрагменты только внутри нового объёма</li>
+              <li>Проверяет фичи и отбрасывает описания существующей системы</li>
+              <li>Риски — это предположения и поводы уточнить, а не приговор</li>
+              <li>Вероятность считается прозрачно и не обнуляется пачкой замечаний</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section features-section" id="features">
+      <div class="container">
+        <div class="section-heading center reveal">
+          <div class="eyebrow">Возможности</div>
+          <h2>Всё для честной оценки ТЗ</h2>
+          <p>Не «ещё одна нейросеть», а рабочий инструмент для тех, кто отвечает за сроки, объём и риски.</p>
+        </div>
+        <div class="features-grid">
+          <article class="feature-card reveal">
+            <div class="feature-icon blue"><svg class="icon"><use href="#i-separate"/></svg></div>
+            <h3>Новый объём без шума</h3>
+            <p>Модель классифицирует все группы блоков и отделяет описание существующей системы от работ исполнителя. Вы можете выбрать разделы вручную — по умолчанию отмечены все, лишние просто не попадут в анализ.</p>
+            <div class="feature-foot">LLM-классификация · BM25-поиск · проверка результата</div>
+          </article>
+          <article class="feature-card reveal" style="--delay:60ms">
+            <div class="feature-icon green"><svg class="icon"><use href="#i-chart"/></svg></div>
+            <h3>Оценка по 5 направлениям</h3>
+            <p>Frontend, Backend, DevOps, QA и Аналитика: часы, уверенность, обоснование и список конкретных фич. На дашборде всё собрано на одном экране — от KPI до распределения часов.</p>
+            <div class="feature-foot">Фичи раскрываются прямо под направлением</div>
+          </article>
+          <article class="feature-card reveal" style="--delay:120ms">
+            <div class="feature-icon amber"><svg class="icon"><use href="#i-risk"/></svg></div>
+            <h3>Риски — не приговор</h3>
+            <p>Модель предполагает рабочие риски, противоречия и пробелы, но отделяет их от невыполнимости. Несоответствие профилю — повод уточнить объём или усилить команду, а не блокировка.</p>
+            <div class="feature-foot">Штраф к вероятности ограничен — шансы не обнуляются</div>
+          </article>
+          <article class="feature-card reveal" style="--delay:60ms">
+            <div class="feature-icon violet"><svg class="icon"><use href="#i-quote"/></svg></div>
+            <h3>Каждая оценка — с цитатой</h3>
+            <p>У фич и рисков есть выдержки из ТЗ. Клик по источнику открывает документ на нужной строке с подсветкой, так что любую цифру можно быстро проверить в первоисточнике.</p>
+            <div class="feature-foot">Документ → строка → цитата</div>
+          </article>
+          <article class="feature-card reveal" style="--delay:120ms">
+            <div class="feature-icon cyan"><svg class="icon"><use href="#i-chat"/></svg></div>
+            <h3>Чат по ТЗ и готовому анализу</h3>
+            <p>Плавающее окно прямо на дашборде: учитывает текст документа, выполненный анализ и историю диалога. Показывает этапы «ищет ответы → думает → печатает», стримит ответ и даёт источники.</p>
+            <div class="feature-foot">Перетаскивается за заголовок и меняет размер</div>
+          </article>
+          <article class="feature-card reveal" style="--delay:180ms">
+            <div class="feature-icon pink"><svg class="icon"><use href="#i-pdf"/></svg></div>
+            <h3>PDF для печати</h3>
+            <p>Перед сохранением — предпросмотр страниц с прокруткой. Итоговый отчёт в светлой теме, со списком фич, рисками и выдержками из ТЗ — без бесполезных ссылок на номера строк.</p>
+            <div class="feature-foot">Предпросмотр → системный диалог сохранения</div>
+          </article>
+          <article class="feature-card reveal">
+            <div class="feature-icon lime"><svg class="icon"><use href="#i-gauge"/></svg></div>
+            <h3>Статистика запросов</h3>
+            <p>Сколько запросов и токенов ушло на анализ, с разбивкой по этапам: определение объёма, каждое направление и проверка. Видно, где именно тяжелее всего.</p>
+            <div class="feature-foot">Вход / выход / reasoning / кэш</div>
+          </article>
+          <article class="feature-card reveal" style="--delay:60ms">
+            <div class="feature-icon slate"><svg class="icon"><use href="#i-lock"/></svg></div>
+            <h3>Локально и под вашим контролем</h3>
+            <p>Документы, профиль, настройки и история анализов хранятся в SQLite на устройстве. Наружу уходит только запрос к выбранной вами модели: OpenAI-совместимый API, OpenCode CLI или Codex CLI.</p>
+            <div class="feature-foot">Без облачного аккаунта TSeck · без телеметрии</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section showcase-section" id="showcase">
+      <div class="container">
+        <div class="section-heading reveal">
+          <div class="eyebrow">Интерфейс</div>
+          <h2>Плотно, наглядно и без лишних кликов</h2>
+          <p>Дашборд, в котором видно и общую картину, и каждую фичу. А чат всегда под рукой — поверх текущего анализа.</p>
+        </div>
+        <div class="showcase-grid">
+          <figure class="shot shot-large reveal">
+            <div class="shot-frame">
+              <img src="assets/screenshots/dashboard.png" alt="Дашборд TSeck с оценкой ТЗ: KPI, распределение часов и список фич" loading="lazy">
+            </div>
+            <figcaption><span>01</span> Дашборд: KPI, часы по направлениям и фичи прямо под выбранным направлением</figcaption>
+          </figure>
+          <figure class="shot shot-chat reveal" style="--delay:140ms">
+            <div class="shot-frame">
+              <img src="assets/screenshots/chat.png" alt="Плавающий чат TSeck по ТЗ и результатам анализа" loading="lazy">
+            </div>
+            <figcaption><span>02</span> Чат учитывает документ и выполненный анализ, отвечает потоково</figcaption>
+          </figure>
+        </div>
+        <div class="showcase-strip reveal">
+          <div class="strip-item"><span class="strip-num">10</span><span>разделов ТЗ видно до запуска — можно снять лишние</span></div>
+          <div class="strip-item"><span class="strip-num">5</span><span>направлений оценки в одном отчёте</span></div>
+          <div class="strip-item"><span class="strip-num">1</span><span>экран вместо десяти вкладок</span></div>
+          <div class="strip-item"><span class="strip-num">0</span><span>ссылок на строки в печатном PDF</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section how-section" id="how">
+      <div class="container">
+        <div class="section-heading center reveal">
+          <div class="eyebrow">Как это работает</div>
+          <h2>От документа до понятного отчёта</h2>
+          <p>Четыре шага, которые превращают большой документ в управляемый объём работ.</p>
+        </div>
+        <div class="steps">
+          <article class="step-card reveal">
+            <div class="step-num">01</div>
+            <h3>Загрузите ТЗ</h3>
+            <p>PDF с текстовым слоем, DOCX, Markdown, HTML или обычный текст. Приложение разбирает документ на смысловые блоки и сохраняет его локально.</p>
+          </article>
+          <article class="step-card reveal" style="--delay:70ms">
+            <div class="step-num">02</div>
+            <h3>Отметьте разделы</h3>
+            <p>Перед запуском видно все разделы документа. По умолчанию отмечены все; снимите лишние — невыбранные разделы вообще не попадут в анализ.</p>
+          </article>
+          <article class="step-card reveal" style="--delay:140ms">
+            <div class="step-num">03</div>
+            <h3>Модель отделяет новое</h3>
+            <p>Группы блоков классифицируются как контекст, работы исполнителя или обязанности. В оценку идёт только новый объём, а затем проверка отбрасывает случайные фичи из описания существующей системы.</p>
+          </article>
+          <article class="step-card reveal" style="--delay:210ms">
+            <div class="step-num">04</div>
+            <h3>Смотрите, проверяйте, сохраняйте</h3>
+            <p>Часы, вероятность, фичи, риски и несоответствия — на одном дашборде. Задайте вопрос в чате, откройте цитату в документе и сохраните светлый PDF для печати.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section download-section" id="download">
+      <div class="container">
+        <div class="download-shell reveal">
+          <div class="download-copy">
+            <div class="eyebrow">Скачать</div>
+            <h2>Последняя стабильная версия</h2>
+            <p class="download-lead">Выберите платформу — кнопка ниже скачает подходящий файл последнего релиза с GitHub.</p>
+            <div class="platform-tabs" role="tablist" aria-label="Платформа">
+              <button class="platform-tab active" data-platform="macos" role="tab" aria-selected="true">
+                <svg class="icon"><use href="#i-apple"/></svg><span>macOS<small>Apple Silicon</small></span>
+              </button>
+              <button class="platform-tab" data-platform="windows" role="tab" aria-selected="false">
+                <svg class="icon"><use href="#i-windows"/></svg><span>Windows<small>x86_64</small></span>
+              </button>
+              <button class="platform-tab" data-platform="linux-amd64" role="tab" aria-selected="false">
+                <svg class="icon"><use href="#i-linux"/></svg><span>Linux<small>amd64 · .deb</small></span>
+              </button>
+              <button class="platform-tab" data-platform="linux-arm64" role="tab" aria-selected="false">
+                <svg class="icon"><use href="#i-linux"/></svg><span>Linux<small>arm64 · .deb</small></span>
+              </button>
+            </div>
+            <div class="download-meta">
+              <span id="release-label">Последний стабильный релиз</span>
+              <a href="https://github.com/dkozlov-code/TSeck/releases" target="_blank" rel="noopener">Все релизы <svg class="icon"><use href="#i-arrow"/></svg></a>
+            </div>
+          </div>
+          <div class="download-card" aria-live="polite">
+            <div class="download-card-glow"></div>
+            <div class="download-os-icon" id="download-os-icon">
+              <svg class="icon"><use href="#i-apple"/></svg>
+            </div>
+            <div class="download-os-name" id="download-os-name">macOS · Apple Silicon</div>
+            <div class="download-file" id="download-file">tseck-vX.Y.Z-macos-aarch64.app.zip</div>
+            <a class="btn btn-primary btn-download" id="download-button" href="https://github.com/dkozlov-code/TSeck/releases/latest" target="_blank" rel="noopener">
+              <svg class="icon"><use href="#i-download"/></svg>
+              <span id="download-button-label">Скачать TSeck</span>
+            </a>
+            <div class="download-note" id="download-note">
+              <svg class="icon"><use href="#i-spark"/></svg>
+              <span>Файл откроется с GitHub Releases. Для работы понадобится выбранная LLM: OpenAI-совместимый API, OpenCode CLI или Codex CLI.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section faq-section" id="faq">
+      <div class="container narrow">
+        <div class="section-heading center reveal">
+          <div class="eyebrow">Вопросы</div>
+          <h2>Коротко о важном</h2>
+        </div>
+        <div class="faq-list reveal">
+          <details open>
+            <summary>Почему модель ошибается на ТЗ на модернизацию и как это решено?</summary>
+            <p>Большая часть такого ТЗ описывает уже существующую систему. Обычный анализ по всему документу считает это описание новыми фичами. TSeck сначала классифицирует все группы блоков, оставляет только работы исполнителя и обязанности, а после оценки отдельным проходом проверяет фичи и отбрасывает описания существующей системы.</p>
+          </details>
+          <details>
+            <summary>Риски и несоответствия снижают вероятность до нуля?</summary>
+            <p>Нет. Риски — это предположения, противоречия и пункты для уточнения, а не вывод о невыполнимости. Несоответствие профилю — повод уточнить объём или усилить команду. Штраф к вероятности ограничен, а сами риски и замечания показываются в отчёте с пояснениями.</p>
+          </details>
+          <details>
+            <summary>Что считается покрытием объёма?</summary>
+            <p>Доля требований классифицированного нового объёма, для которых в отчёте есть фичи. Описательная часть существующей системы в расчёт не входит — исполнитель не должен её «покрывать».</p>
+          </details>
+          <details>
+            <summary>Можно ли проверить, откуда взялась оценка?</summary>
+            <p>Да. У фич и рисков есть выдержки из ТЗ; клик открывает документ на нужной строке с подсветкой. В чате можно спросить, почему получилась такая оценка или что входит в новый объём, — он учитывает текст ТЗ, выполненный анализ и историю диалога.</p>
+          </details>
+          <details>
+            <summary>Куда уходят данные?</summary>
+            <p>Документы, профиль, настройки и история анализов хранятся локально в SQLite. Наружу отправляется только запрос к выбранной вами модели через настроенный коннектор. Отчёт TSeck не отправляет.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <span class="brand-logo small">T</span>
+        <div><strong>TSeck</strong><span>Аудитор технических заданий</span></div>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/dkozlov-code/TSeck" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/dkozlov-code/TSeck/releases" target="_blank" rel="noopener">Релизы</a>
+        <a href="#download">Скачать</a>
+        <span>Apache-2.0</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,267 @@
+name: Release
+
+# Releases are created only from main: every push (including a merged pull
+# request) and manual workflow_dispatch from main publish the next SemVer tag.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Версия релиза (по умолчанию patch)"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+
+permissions:
+  contents: read
+  packages: read
+
+# Serialize releases: never cancel a release that is already in progress.
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  version:
+    name: Version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compute release version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}
+        run: |
+          set -euo pipefail
+          version="$(./docker/scripts/next-version.sh "$BUMP")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${version}"
+
+  test:
+    name: Test (Docker)
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR for prebuilt builder
+        continue-on-error: true
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Format, clippy and tests in Docker
+        env:
+          TSCEK_BUILDER_IMAGE: ghcr.io/${{ github.repository_owner }}/tseck-builder:rust-1.100.1-amd64-test
+          DOCKER_CACHE_FROM: type=gha,scope=tseck-test
+          DOCKER_CACHE_TO: type=gha,mode=max,scope=tseck-test
+          BUILDKIT_PROGRESS: plain
+        run: make test
+
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: linux-x86_64
+            os: ubuntu-latest
+            kind: docker
+            platform: linux/amd64
+            deb_arch: amd64
+            binary: dist/linux-x86_64/tseck
+          - artifact: linux-aarch64
+            # Native ARM64 runner: compiling GPUI/wgpu under QEMU takes 20+ min.
+            os: ubuntu-24.04-arm
+            kind: docker
+            platform: linux/arm64
+            deb_arch: arm64
+            binary: dist/linux-aarch64/tseck
+          - artifact: macos-aarch64
+            os: macos-latest
+            kind: macos
+            target: aarch64-apple-darwin
+            binary: target/aarch64-apple-darwin/release/tseck
+          - artifact: windows-x86_64
+            os: windows-latest
+            kind: windows
+            target: x86_64-pc-windows-msvc
+            binary: target/x86_64-pc-windows-msvc/release/tseck.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # ----- Linux (Docker) ------------------------------------------------
+      - name: Set up Docker Buildx
+        if: matrix.kind == 'docker'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR for prebuilt builder
+        if: matrix.kind == 'docker'
+        continue-on-error: true
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build in Docker
+        if: matrix.kind == 'docker'
+        env:
+          TSCEK_BUILDER_IMAGE: ghcr.io/${{ github.repository_owner }}/tseck-builder:rust-1.100.1-${{ matrix.deb_arch }}-release
+          DOCKER_CACHE_FROM: type=gha,scope=tseck-build-${{ matrix.artifact }}
+          DOCKER_CACHE_TO: type=gha,mode=max,scope=tseck-build-${{ matrix.artifact }}
+          BUILDKIT_PROGRESS: plain
+        run: |
+          make build \
+            PLATFORM=${{ matrix.platform }} \
+            VERSION=${{ needs.version.outputs.version }}
+
+      # ----- macOS / Windows (native toolchains) ---------------------------
+      - name: Install Rust (native)
+        if: matrix.kind != 'docker'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo (native)
+        if: matrix.kind != 'docker'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.artifact }}
+
+      - name: Build Windows binary
+        if: matrix.kind == 'windows'
+        env:
+          TSCEK_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build macOS app bundle
+        if: matrix.kind == 'macos'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TSCEK_TARGET: ${{ matrix.target }}
+        run: ./docker/scripts/macos-app.sh
+
+      # ----- Common: stage + upload ---------------------------------------
+      - name: Stage artifact
+        if: matrix.kind != 'macos'
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [[ "${{ matrix.kind }}" == "windows" ]]; then
+            src="${{ matrix.binary }}"
+            dst="dist/tseck-${TAG}-windows-x86_64.exe"
+          elif [[ "${{ matrix.kind }}" == "docker" ]]; then
+            src="dist/${{ matrix.artifact }}/tseck.deb"
+            dst="dist/tseck-${TAG}-ubuntu-${{ matrix.deb_arch }}.deb"
+          else
+            echo "error: unsupported artifact kind ${{ matrix.kind }}" >&2
+            exit 1
+          fi
+          [[ -f "$src" ]] || { echo "error: missing $src" >&2; exit 1; }
+          cp "$src" "$dst"
+          chmod +x "$dst" 2>/dev/null || true
+          echo "ASSET_PATH=${dst}" >> "$GITHUB_ENV"
+          ls -lh "$dst"
+
+      - name: Stage macOS app bundle
+        if: matrix.kind == 'macos'
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          asset="dist/tseck-${TAG}-macos-aarch64.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/TSeck.app "$asset"
+          echo "ASSET_PATH=${asset}" >> "$GITHUB_ENV"
+          ls -lh "$asset"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ env.ASSET_PATH }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Release
+    needs: [version, test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            tag_commit="$(git rev-list -n 1 "refs/tags/${TAG}")"
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "error: tag ${TAG} already points to ${tag_commit}, expected ${GITHUB_SHA}" >&2
+              exit 1
+            fi
+            echo "Tag ${TAG} already exists on this commit; publishing assets"
+          else
+            git tag -a "${TAG}" -m "TSeck ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+          ls -lh release
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release/* --clobber
+          else
+            gh release create "${TAG}" release/* \
+              --title "TSeck ${TAG}" \
+              --generate-notes \
+              --latest
+          fi

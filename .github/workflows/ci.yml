@@ -1,0 +1,223 @@
+name: CI
+
+on:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: CI never writes to the repository.
+permissions:
+  contents: read
+  packages: read
+
+# Feature branches and PRs cancel superseded runs. Pushes to main are handled
+# by the separate Release workflow (release.yml).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compute dev version
+        id: version
+        run: |
+          set -euo pipefail
+          base="$(./docker/scripts/next-version.sh patch)"
+          version="${base}-dev.${GITHUB_RUN_NUMBER}.${GITHUB_SHA::7}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "Version: ${version}"
+
+  test:
+    name: Test (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR for prebuilt builder
+        continue-on-error: true
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Format, clippy and tests in Docker
+        env:
+          TSCEK_BUILDER_IMAGE: ghcr.io/${{ github.repository_owner }}/tseck-builder:rust-1.100.1-amd64-test
+          DOCKER_CACHE_FROM: type=gha,scope=tseck-test
+          DOCKER_CACHE_TO: type=gha,mode=max,scope=tseck-test
+          BUILDKIT_PROGRESS: plain
+        run: make test
+
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux is built in Docker exactly like local `make build`.
+          - artifact: linux-x86_64
+            os: ubuntu-latest
+            kind: docker
+            platform: linux/amd64
+            deb_arch: amd64
+            binary: dist/linux-x86_64/tseck
+          - artifact: linux-aarch64
+            # Native ARM64 runner: compiling GPUI/wgpu under QEMU takes 20+ min.
+            os: ubuntu-24.04-arm
+            kind: docker
+            platform: linux/arm64
+            deb_arch: arm64
+            binary: dist/linux-aarch64/tseck
+          # Native GUI toolchains: Apple's Metal SDK and MSVC cannot be
+          # cross-compiled from a Linux container, so these run on native runners.
+          - artifact: macos-aarch64
+            os: macos-latest
+            kind: macos
+            target: aarch64-apple-darwin
+            binary: target/aarch64-apple-darwin/release/tseck
+          - artifact: windows-x86_64
+            os: windows-latest
+            kind: windows
+            target: x86_64-pc-windows-msvc
+            binary: target/x86_64-pc-windows-msvc/release/tseck.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # ----- Linux (Docker) ------------------------------------------------
+      - name: Set up Docker Buildx
+        if: matrix.kind == 'docker'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR for prebuilt builder
+        if: matrix.kind == 'docker'
+        continue-on-error: true
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build in Docker
+        if: matrix.kind == 'docker'
+        env:
+          TSCEK_BUILDER_IMAGE: ghcr.io/${{ github.repository_owner }}/tseck-builder:rust-1.100.1-${{ matrix.deb_arch }}-release
+          DOCKER_CACHE_FROM: type=gha,scope=tseck-build-${{ matrix.artifact }}
+          DOCKER_CACHE_TO: type=gha,mode=max,scope=tseck-build-${{ matrix.artifact }}
+          BUILDKIT_PROGRESS: plain
+        run: |
+          make build \
+            PLATFORM=${{ matrix.platform }} \
+            VERSION=${{ needs.version.outputs.version }}
+
+      - name: Install Linux runtime libraries for smoke test
+        if: matrix.artifact == 'linux-x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libfontconfig1 libgl1 libvulkan1 libwayland-client0 \
+            libx11-6 libxcb1 libxkbcommon-x11-0 libxkbcommon0
+
+      - name: Smoke-test Linux x86_64 binary
+        if: matrix.artifact == 'linux-x86_64'
+        run: |
+          ./dist/linux-x86_64/tseck --version
+          ./dist/linux-x86_64/tseck --help >/dev/null
+
+      # ----- macOS / Windows (native toolchains) ---------------------------
+      - name: Install Rust (native)
+        if: matrix.kind != 'docker'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo (native)
+        if: matrix.kind != 'docker'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.artifact }}
+
+      - name: Build Windows binary
+        if: matrix.kind == 'windows'
+        env:
+          TSCEK_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build macOS app bundle
+        if: matrix.kind == 'macos'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TSCEK_TARGET: ${{ matrix.target }}
+        run: ./docker/scripts/macos-app.sh
+
+      # ----- Common: stage + upload ---------------------------------------
+      - name: Stage artifact
+        if: matrix.kind != 'macos'
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [[ "${{ matrix.kind }}" == "windows" ]]; then
+            src="${{ matrix.binary }}"
+            dst="dist/tseck-${TAG}-windows-x86_64.exe"
+          elif [[ "${{ matrix.kind }}" == "docker" ]]; then
+            src="dist/${{ matrix.artifact }}/tseck.deb"
+            dst="dist/tseck-${TAG}-ubuntu-${{ matrix.deb_arch }}.deb"
+          else
+            echo "error: unsupported artifact kind ${{ matrix.kind }}" >&2
+            exit 1
+          fi
+          [[ -f "$src" ]] || { echo "error: missing $src" >&2; exit 1; }
+          cp "$src" "$dst"
+          chmod +x "$dst" 2>/dev/null || true
+          echo "ASSET_PATH=${dst}" >> "$GITHUB_ENV"
+          ls -lh "$dst"
+
+      - name: Stage macOS app bundle
+        if: matrix.kind == 'macos'
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          asset="dist/tseck-${TAG}-macos-aarch64.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/TSeck.app "$asset"
+          echo "ASSET_PATH=${asset}" >> "$GITHUB_ENV"
+          ls -lh "$asset"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ env.ASSET_PATH }}
+          if-no-files-found: error
+          retention-days: 7
