@@ -459,11 +459,11 @@ fn ask_llm(
     );
     let raw = connector.complete(system, &user)?;
     let value = extract_json_object(&raw)?;
-    let parsed: RagLlmAnswer =
-        serde_json::from_value(value).map_err(|error| format!("схема ответа: {error}"))?;
+    let parsed: RagLlmAnswer = serde_json::from_value(value)
+        .map_err(|error| format!("не удалось разобрать ответ: {error}"))?;
     let answer = parsed.answer.trim().to_string();
     if answer.is_empty() {
-        return Err("LLM вернул пустой ответ".to_string());
+        return Err("Сервис вернул пустой ответ".to_string());
     }
     let mut citations = Vec::new();
     for block_id in parsed.citations {

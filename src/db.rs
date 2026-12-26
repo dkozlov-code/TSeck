@@ -59,7 +59,7 @@ impl Store {
         let store = Self { path };
         let conn = store.connect()?;
         conn.execute_batch(SCHEMA)
-            .map_err(|error| format!("не удалось инициализировать БД: {error}"))?;
+            .map_err(|error| format!("не удалось подготовить локальное хранилище: {error}"))?;
         Ok(store)
     }
 
@@ -94,11 +94,11 @@ impl Store {
 
     fn connect(&self) -> Result<Connection, String> {
         let conn = Connection::open(&self.path)
-            .map_err(|error| format!("не удалось открыть БД {}: {error}", self.path.display()))?;
+            .map_err(|error| format!("не удалось открыть локальное хранилище: {error}"))?;
         conn.busy_timeout(Duration::from_secs(5))
-            .map_err(|error| format!("SQLite busy_timeout: {error}"))?;
+            .map_err(|error| format!("не удалось настроить локальное хранилище: {error}"))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
-            .map_err(|error| format!("SQLite pragma: {error}"))?;
+            .map_err(|error| format!("не удалось настроить локальное хранилище: {error}"))?;
         Ok(conn)
     }
 
@@ -449,5 +449,5 @@ fn home_dir() -> PathBuf {
 }
 
 fn db_error(error: rusqlite::Error) -> String {
-    format!("ошибка SQLite: {error}")
+    format!("ошибка локального хранилища: {error}")
 }

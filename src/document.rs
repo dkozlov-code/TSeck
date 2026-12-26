@@ -70,8 +70,8 @@ pub fn parse_file(path: &Path) -> Result<ParsedDocument, String> {
     let source = SourceDocument::from_file(path).map_err(|error| {
         format!(
             "Не удалось прочитать «{name}»: {error}. \
-             Поддерживаются PDF с текстовым слоем, DOCX, Markdown, HTML и текст; \
-             сканы без текстового слоя пока не поддерживаются."
+             Поддерживаются PDF, DOCX, Markdown, HTML и обычный текст; \
+             сканы и изображения пока не поддерживаются."
         )
     })?;
     let converter =
@@ -79,7 +79,7 @@ pub fn parse_file(path: &Path) -> Result<ParsedDocument, String> {
     let result = converter.convert(source).map_err(|error| {
         format!(
             "Не удалось разобрать «{name}»: {error}. \
-             Сканы без текстового слоя пока не поддерживаются."
+             Сканы и изображения пока не поддерживаются."
         )
     })?;
 
@@ -87,12 +87,12 @@ pub fn parse_file(path: &Path) -> Result<ParsedDocument, String> {
     let markdown = result.document.export_to_markdown();
     if markdown.trim().is_empty() {
         return Err(format!(
-            "в документе «{name}» не найден текст (возможно, это скан без текстового слоя)"
+            "В документе «{name}» не найден текст (возможно, это скан или изображение)"
         ));
     }
     let blocks = split_markdown(&markdown, paged);
     if blocks.is_empty() {
-        return Err(format!("в документе «{name}» не найден текст"));
+        return Err(format!("В документе «{name}» не найден текст"));
     }
 
     Ok(ParsedDocument {

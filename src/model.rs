@@ -304,6 +304,17 @@ impl LlmProvider {
     }
 }
 
+impl LlmProvider {
+    /// Friendly connection name for onboarding and settings (header keeps `title`).
+    pub fn connection_title(self) -> &'static str {
+        match self {
+            LlmProvider::OpenAi => "OpenAI и совместимые",
+            LlmProvider::OpenCode => "OpenCode",
+            LlmProvider::ChatGpt => "ChatGPT (Codex)",
+        }
+    }
+}
+
 impl ConnectorSettings {
     /// Selected model for the active provider (or a readable default label).
     pub fn active_model(&self) -> String {

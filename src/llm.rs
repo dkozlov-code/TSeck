@@ -24,13 +24,10 @@ pub fn build_connector(settings: &ConnectorSettings) -> Result<Box<dyn LlmConnec
             let base_url = settings.openai_base_url.trim();
             let model = settings.openai_model.trim();
             if base_url.is_empty() {
-                return Err(
-                    "OpenAI API URL не заполнен (укажите, например, https://api.openai.com/v1)"
-                        .into(),
-                );
+                return Err("Укажите адрес сервиса (например, https://api.openai.com/v1)".into());
             }
             if model.is_empty() {
-                return Err("модель OpenAI API не указана".into());
+                return Err("Укажите модель".into());
             }
             let api_key = if settings.openai_api_key.trim().is_empty() {
                 std::env::var("OPENAI_API_KEY").unwrap_or_default()
@@ -39,7 +36,8 @@ pub fn build_connector(settings: &ConnectorSettings) -> Result<Box<dyn LlmConnec
             };
             if base_url.contains("api.openai.com") && api_key.is_empty() {
                 return Err(
-                    "для api.openai.com нужен API-ключ (или укажите URL локального/корпоративного OpenAI-совместимого сервера)".into(),
+                    "Для api.openai.com нужен ключ доступа (или укажите адрес локального сервиса)"
+                        .into(),
                 );
             }
             Ok(Box::new(OpenAiConnector {
@@ -49,13 +47,13 @@ pub fn build_connector(settings: &ConnectorSettings) -> Result<Box<dyn LlmConnec
                 client: Client::builder()
                     .timeout(Duration::from_secs(180))
                     .build()
-                    .map_err(|error| format!("HTTP-клиент: {error}"))?,
+                    .map_err(|error| format!("Не удалось подготовить подключение: {error}"))?,
             }))
         }
         LlmProvider::OpenCode => {
             let program =
                 std::env::var("TSCEK_OPENCODE_BIN").unwrap_or_else(|_| "opencode".to_string());
-            let program = find_program(&program, "opencode", "TSCEK_OPENCODE_BIN")?;
+            let program = find_program(&program, "opencode")?;
             Ok(Box::new(OpenCodeConnector {
                 program,
                 model: settings.opencode_model.trim().to_string(),
@@ -63,7 +61,7 @@ pub fn build_connector(settings: &ConnectorSettings) -> Result<Box<dyn LlmConnec
         }
         LlmProvider::ChatGpt => {
             let program = std::env::var("TSCEK_CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
-            let program = find_program(&program, "codex", "TSCEK_CODEX_BIN")?;
+            let program = find_program(&program, "codex")?;
             Ok(Box::new(ChatGptConnector {
                 program,
                 model: settings.chatgpt_model.trim().to_string(),
@@ -72,7 +70,7 @@ pub fn build_connector(settings: &ConnectorSettings) -> Result<Box<dyn LlmConnec
     }
 }
 
-fn find_program(program: &str, name: &str, env_hint: &str) -> Result<String, String> {
+fn find_program(program: &str, name: &str) -> Result<String, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if program.contains('/') || program.contains('\\') {
         candidates.push(PathBuf::from(program));
@@ -112,7 +110,7 @@ fn find_program(program: &str, name: &str, env_hint: &str) -> Result<String, Str
         }
     }
     Err(format!(
-        "программа `{name}` не найдена; установите и авторизуйте её или задайте путь в переменной {env_hint}"
+        "Не найдена программа `{name}`. Установите и авторизуйте её, затем повторите проверку."
     ))
 }
 
@@ -141,13 +139,13 @@ pub fn probe_cli(provider: LlmProvider) -> CliProbe {
                 program: String::new(),
                 version: None,
                 models: Vec::new(),
-                error: Some("этот провайдер не использует CLI".to_string()),
+                error: Some("для этого способа подключения проверка не требуется".to_string()),
                 models_error: None,
             };
         }
     };
     let configured = std::env::var(env_key).unwrap_or_else(|_| default_program.to_string());
-    let program = match find_program(&configured, label, env_key) {
+    let program = match find_program(&configured, label) {
         Ok(program) => program,
         Err(error) => {
             return CliProbe {
@@ -382,7 +380,7 @@ impl OpenAiConnector {
         }
         request
             .send()
-            .map_err(|error| format!("HTTP-запрос к {}: {error}", self.endpoint()))
+            .map_err(|error| format!("Не удалось связаться с сервисом: {error}"))
     }
 }
 
@@ -404,21 +402,20 @@ impl LlmConnector for OpenAiConnector {
         if !status.is_success() {
             let detail = response.text().unwrap_or_default();
             return Err(format!(
-                "{}: HTTP {}: {}",
-                self.endpoint(),
+                "Сервис вернул ошибку {}: {}",
                 status.as_u16(),
                 truncate_chars(detail.trim(), 400)
             ));
         }
         let payload: Value = response
             .json()
-            .map_err(|error| format!("ответ {} не JSON: {error}", self.endpoint()))?;
+            .map_err(|error| format!("Сервис вернул ответ в неожиданном формате: {error}"))?;
         payload
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
             .map(str::to_string)
             .filter(|content| !content.trim().is_empty())
-            .ok_or_else(|| "в ответе API нет choices[0].message.content".to_string())
+            .ok_or_else(|| "Сервис вернул пустой ответ".to_string())
     }
 }
 
@@ -442,7 +439,7 @@ impl LlmConnector for OpenCodeConnector {
             command.arg("--model").arg(&self.model);
         }
         command.arg(&prompt);
-        run_cli(command, &self.program, "opencode run")
+        run_cli(command, &self.program, "OpenCode")
     }
 }
 
@@ -466,7 +463,7 @@ impl LlmConnector for ChatGptConnector {
             command.arg("--model").arg(&self.model);
         }
         command.arg(&prompt);
-        run_cli(command, &self.program, "codex exec")
+        run_cli(command, &self.program, "Codex")
     }
 }
 
@@ -488,17 +485,17 @@ fn run_cli(mut command: Command, program: &str, label: &str) -> Result<String, S
         .spawn()
         .map_err(|error| {
             format!(
-                "не удалось запустить `{program}` ({label}): {error}. Установлен ли CLI и доступен ли он в PATH?"
+                "Не удалось запустить `{program}`: {error}. Проверьте, что программа установлена и доступна."
             )
         })?;
     let mut stdout_pipe = child
         .stdout
         .take()
-        .ok_or_else(|| format!("`{label}`: нет stdout"))?;
+        .ok_or_else(|| format!("{label} не вернула данные"))?;
     let mut stderr_pipe = child
         .stderr
         .take()
-        .ok_or_else(|| format!("`{label}`: нет stderr"))?;
+        .ok_or_else(|| format!("{label} не вернула данные"))?;
     let stdout_reader = std::thread::spawn(move || {
         let mut buffer = Vec::new();
         let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buffer);
@@ -519,11 +516,11 @@ fn run_cli(mut command: Command, program: &str, label: &str) -> Result<String, S
                     let _ = child.wait();
                     let _ = stdout_reader.join();
                     let _ = stderr_reader.join();
-                    return Err(format!("`{label}` не ответил за 300 секунд"));
+                    return Err(format!("{label} не ответила за 300 секунд"));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(error) => return Err(format!("`{label}`: {error}")),
+            Err(error) => return Err(format!("{label}: {error}")),
         }
     };
     let stdout_bytes = stdout_reader.join().unwrap_or_default();
@@ -531,7 +528,7 @@ fn run_cli(mut command: Command, program: &str, label: &str) -> Result<String, S
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
-            "`{label}` завершился с кодом {:?}: {}",
+            "{label} завершила работу с ошибкой ({:?}): {}",
             status.code(),
             truncate_chars(stderr.trim(), 500)
         ));
@@ -540,7 +537,7 @@ fn run_cli(mut command: Command, program: &str, label: &str) -> Result<String, S
     if stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
-            "`{label}` вернул пустой ответ: {}",
+            "{label} вернула пустой ответ: {}",
             truncate_chars(stderr.trim(), 500)
         ));
     }
@@ -567,17 +564,17 @@ pub fn extract_json_object(raw: &str) -> Result<Value, String> {
     };
     let start = without_fence
         .find('{')
-        .ok_or_else(|| "в ответе модели нет JSON-объекта".to_string())?;
+        .ok_or_else(|| "ответ не содержит данных ожидаемого формата".to_string())?;
     let end = without_fence
         .rfind('}')
-        .ok_or_else(|| "в ответе модели нет закрывающей скобки JSON".to_string())?;
+        .ok_or_else(|| "ответ имеет неожиданный формат".to_string())?;
     if end <= start {
-        return Err("в ответе модели некорректный JSON".to_string());
+        return Err("не удалось разобрать ответ".to_string());
     }
     let value: Value = serde_json::from_str(&without_fence[start..=end])
-        .map_err(|error| format!("JSON модели не разобран: {error}"))?;
+        .map_err(|error| format!("не удалось разобрать ответ: {error}"))?;
     if !value.is_object() {
-        return Err("ожидался JSON-объект".to_string());
+        return Err("неожиданный формат ответа".to_string());
     }
     Ok(value)
 }
@@ -611,8 +608,10 @@ pub fn direction_system_prompt(direction: Direction) -> String {
          Требования к ответу:\n\
          - block_id бери только из переданных блоков;\n\
          - estimates должны покрывать ключевые требования направления, сумма оценок может отличаться от hours;\n\
+         - confidence — реалистичная уверенность в оценке с учётом профиля команды; не занижай её только из-за большого объёма ТЗ, если требования понятны и команда покрывает стек;\n\
          - mismatches — только реальные пробелы профиля: смежный специалист может закрыть задачу (backend может взять DevOps-задачи, frontend — смежные UI-задачи и т.п.), такие задачи учитывай в часах направления с запасом и НЕ считай несоответствием; отмечай несоответствие только если нужна отдельная редкая экспертиза/роль или критичный стек, который команда объективно не покрывает;\n\
-         - risks — противоречия между разделами ТЗ, нереалистичные сроки, отсутствие приёмки/безопасности/метрик;\n\
+         - risks — только конкретные подтверждённые цитатой проблемы, которые реально угрожают срокам, бюджету или результату: противоречия между разделами ТЗ, нереалистичные сроки, критичные пробелы в приёмке/безопасности/метриках; не считай риском обычные требования, стандартные интеграции, мелкие уточнения или то, что покрыто профилем команды; не дублируй один и тот же риск разными формулировками; обычно 0–2 риска на направление, а при отсутствии существенных проблем верни пустой список;\n\
+         - severity: high — только если проблема блокирует сдачу, делает ТЗ невыполнимым или прямо противоречит другим требованиям; medium — заметно влияет на сроки или объём, но решается в рабочем порядке; low — некритичное уточнение; сомневаешься между medium и high — выбирай medium; сомневаешься, указывать ли риск — не указывай;\n\
          - не выдумывай цитаты и факты, которых нет во входных данных;\n\
          - все строки на русском языке. Ответ должен быть валидным JSON.",
         title = direction.title()

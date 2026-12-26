@@ -140,10 +140,7 @@ fn analyze_connector_with_progress(
             current: current_step,
             total: total_steps,
             title: steps[current_step - 1].clone(),
-            detail: format!(
-                "{} оценивает фичи, часы, риски и несоответствия",
-                connector.name()
-            ),
+            detail: "Оцениваю работы, часы, риски и несоответствия".to_string(),
             steps: steps.clone(),
         });
 
@@ -151,16 +148,16 @@ fn analyze_connector_with_progress(
             build_direction_user_prompt(document, direction, members, &candidates, &relevant);
         let raw = connector
             .complete(&direction_system_prompt(direction), &user_prompt)
-            .map_err(|error| format!("Модель [{}]: {error}", direction.title()))?;
+            .map_err(|error| format!("Направление «{}»: {error}", direction.title()))?;
         let answer = parse_direction_answer(&raw).map_err(|error| {
             format!(
-                "Модель [{}]: некорректный ответ: {error}",
+                "Направление «{}»: некорректный ответ: {error}",
                 direction.title()
             )
         })?;
         if !answer.hours.is_finite() || answer.hours < 0.0 {
             return Err(format!(
-                "Модель [{}]: некорректная оценка часов",
+                "Направление «{}»: некорректная оценка часов",
                 direction.title()
             ));
         }
@@ -212,7 +209,7 @@ fn analyze_connector_with_progress(
         };
         if hours > 0.0 && dir_features.is_empty() {
             return Err(format!(
-                "Модель [{}] вернула оценку без списка фич",
+                "Оценка направления «{}» получена без списка фич",
                 direction.title()
             ));
         }
@@ -225,7 +222,7 @@ fn analyze_connector_with_progress(
             0.0
         };
         let rationale = if rationale.trim().is_empty() {
-            "Оценка модели".to_string()
+            "Обоснование не указано".to_string()
         } else {
             truncate_chars(rationale.trim(), 500)
         };
@@ -247,17 +244,14 @@ fn analyze_connector_with_progress(
                 .find(|block| block.id == mismatch.block_id)
             else {
                 return Err(format!(
-                    "Модель [{}]: несоответствие ссылается на несуществующий блок {}",
+                    "Направление «{}»: несоответствие ссылается на несуществующий блок {}",
                     direction.title(),
                     mismatch.block_id
                 ));
             };
             let item = MismatchItem {
                 title: format!("Несоответствие профилю · {}", direction.title()),
-                detail: format!(
-                    "Модель отмечает нехватку в профиле команды: {}.",
-                    missing.join(", ")
-                ),
+                detail: format!("В профиле команды не указано: {}.", missing.join(", ")),
                 missing_skills: missing,
                 citations: vec![make_citation(block)],
             };
@@ -282,12 +276,12 @@ fn analyze_connector_with_progress(
             }
             if citations.is_empty() {
                 return Err(format!(
-                    "Модель [{}]: риск без корректной ссылки на блок ТЗ",
+                    "Направление «{}»: риск без корректной ссылки на блок ТЗ",
                     direction.title()
                 ));
             }
             let title = if risk.title.trim().is_empty() {
-                "Риск, отмеченный моделью".to_string()
+                "Риск по ТЗ".to_string()
             } else {
                 truncate_chars(risk.title.trim(), 120)
             };
@@ -331,71 +325,12 @@ fn analyze_connector_with_progress(
 
     let total_hours = round1(directions.iter().map(|item| item.hours).sum::<f32>());
     if total_hours <= 0.0 {
-        return Err("Модель не оценила трудозатраты (0 часов)".to_string());
+        return Err("Не удалось оценить трудозатраты (0 часов)".to_string());
     }
 
-    let confidence = directions
-        .iter()
-        .map(|item| item.confidence * item.hours)
-        .sum::<f32>()
-        / total_hours;
-    let content_blocks = document
-        .blocks
-        .iter()
-        .filter(|block| {
-            !matches!(block.kind, crate::model::BlockKind::Heading) && !block.text.trim().is_empty()
-        })
-        .count();
-    let mut assessed_blocks: Vec<usize> = Vec::new();
-    for requirement in &requirements {
-        if !assessed_blocks.contains(&requirement.block_id) {
-            assessed_blocks.push(requirement.block_id);
-        }
-    }
-    let coverage = if content_blocks == 0 {
-        0.0
-    } else {
-        ((assessed_blocks.len() as f32 / content_blocks as f32).min(1.0) * 100.0).round() / 100.0
-    };
-
-    let mut risk_score = 0.0f32;
-    for risk in &risks {
-        risk_score += match risk.severity {
-            RiskSeverity::High => 0.16,
-            RiskSeverity::Medium => 0.09,
-            RiskSeverity::Low => 0.04,
-        };
-    }
-    risk_score += mismatches.len().min(6) as f32 * 0.07;
-    if members.is_empty() {
-        risk_score += 0.2;
-    }
-    let risk_score = (risk_score.clamp(0.0, 0.9) * 100.0).round() / 100.0;
-
-    let team_factor = if members.is_empty() { 0.7 } else { 1.0 };
-    let probability = ((coverage * (0.35 + 0.65 * confidence) * (1.0 - risk_score) * team_factor)
-        .clamp(0.0, 1.0)
-        * 1000.0)
-        .round()
-        / 1000.0;
-
-    let summary = format!(
-        "Оценка: {:.1} ч, вероятность выполнения {:.0}%, уверенность {:.0}%, покрытие {:.0}%. \
-         Рисков: {}, несоответствий профилю: {}.",
-        total_hours,
-        probability * 100.0,
-        confidence * 100.0,
-        coverage * 100.0,
-        risks.len(),
-        mismatches.len()
-    );
-
-    let probability_formula = format!(
-        "вероятность = покрытие ({coverage:.2}) × (0.35 + 0.65 × уверенность ({confidence:.2})) \
-         × (1 − риск ({risk_score:.2})) × командный коэффициент ({team_factor:.2}) = {probability:.3}"
-    );
-
-    Ok(AnalysisReport {
+    let summary = String::new();
+    let probability_formula = String::new();
+    let mut report = AnalysisReport {
         document_id: document.id,
         document_name: document.name.clone(),
         generated_at: now_iso(),
@@ -403,17 +338,100 @@ fn analyze_connector_with_progress(
         used_llm: true,
         summary,
         total_hours,
-        probability,
-        coverage,
-        confidence: clamp_confidence(confidence),
-        risk_score,
+        probability: 0.0,
+        coverage: 0.0,
+        confidence: 0.0,
+        risk_score: 0.0,
         probability_formula,
         directions,
         requirements,
         mismatches,
         risks,
         warnings: Vec::new(),
-    })
+    };
+    refresh_report_metrics(&mut report, document, members);
+    Ok(report)
+}
+
+/// Recalculate probability, coverage and summary from the report contents.
+/// Used after analysis and when loading older saved reports so their forecast
+/// reflects the current calculation rules.
+pub fn refresh_report_metrics(
+    report: &mut AnalysisReport,
+    document: &DocumentRecord,
+    members: &[TeamMember],
+) {
+    let total_hours = report.total_hours.max(0.1);
+    let confidence = report
+        .directions
+        .iter()
+        .map(|item| item.confidence * item.hours)
+        .sum::<f32>()
+        / total_hours;
+
+    let candidate_blocks = extract_requirements(document);
+    let mut expected_blocks: Vec<usize> = Vec::new();
+    for candidate in &candidate_blocks {
+        if !expected_blocks.contains(&candidate.block_id) {
+            expected_blocks.push(candidate.block_id);
+        }
+    }
+    let mut assessed_blocks: Vec<usize> = Vec::new();
+    for requirement in &report.requirements {
+        if expected_blocks.contains(&requirement.block_id)
+            && !assessed_blocks.contains(&requirement.block_id)
+        {
+            assessed_blocks.push(requirement.block_id);
+        }
+    }
+    let coverage = if expected_blocks.is_empty() {
+        0.0
+    } else {
+        (assessed_blocks.len() as f32 / expected_blocks.len() as f32).clamp(0.0, 1.0)
+    };
+    let coverage = (coverage * 100.0).round() / 100.0;
+
+    let mut risk_score = 0.0f32;
+    for risk in &report.risks {
+        risk_score += match risk.severity {
+            RiskSeverity::High => 0.04,
+            RiskSeverity::Medium => 0.02,
+            RiskSeverity::Low => 0.01,
+        };
+    }
+    risk_score += report.mismatches.len().min(6) as f32 * 0.015;
+    if members.is_empty() {
+        risk_score += 0.2;
+    }
+    let risk_score = (risk_score.clamp(0.0, 0.25) * 100.0).round() / 100.0;
+
+    let team_factor = if members.is_empty() { 0.8 } else { 1.0 };
+    let coverage_factor = 0.6 + 0.4 * coverage;
+    let confidence_factor = 0.55 + 0.45 * confidence;
+    let probability = ((coverage_factor * confidence_factor * (1.0 - risk_score) * team_factor)
+        .clamp(0.0, 1.0)
+        * 1000.0)
+        .round()
+        / 1000.0;
+
+    report.coverage = coverage;
+    report.confidence = clamp_confidence(confidence);
+    report.risk_score = risk_score;
+    report.probability = probability;
+    report.summary = format!(
+        "Оценка: {:.1} ч, вероятность выполнения {:.0}%, уверенность {:.0}%, покрытие {:.0}%. \
+         Рисков: {}, несоответствий профилю: {}.",
+        report.total_hours,
+        probability * 100.0,
+        report.confidence * 100.0,
+        coverage * 100.0,
+        report.risks.len(),
+        report.mismatches.len()
+    );
+    report.probability_formula = format!(
+        "вероятность = (0.6 + 0.4 × покрытие ({coverage:.2})) × (0.55 + 0.45 × уверенность ({confidence:.2})) \
+         × (1 − риск ({risk_score:.2})) × командный коэффициент ({team_factor:.2}) = {probability:.3}"
+    );
 }
 
 fn weighted_confidence(features: &[RequirementEstimate]) -> f32 {
@@ -684,6 +702,38 @@ mod tests {
     }
 
     #[test]
+    fn refresh_metrics_keeps_probability_realistic_with_many_risks() {
+        let mock = MockConnector::new();
+        let mut report = analyze_with_connector(&document(), &members(), &mock).expect("analysis");
+        let base_risk = report.risks[0].clone();
+        for index in 0..12 {
+            let mut risk = base_risk.clone();
+            risk.title = format!("Риск {index}");
+            risk.severity = RiskSeverity::High;
+            report.risks.push(risk);
+        }
+        let base_mismatch = report.mismatches[0].clone();
+        for index in 0..8 {
+            let mut mismatch = base_mismatch.clone();
+            mismatch.missing_skills = vec![format!("Навык {index}")];
+            report.mismatches.push(mismatch);
+        }
+        report.probability = 0.01;
+        report.coverage = 0.13;
+        report.risk_score = 0.9;
+        refresh_report_metrics(&mut report, &document(), &members());
+        assert!(report.coverage > 0.4, "coverage was {}", report.coverage);
+        assert!(report.risk_score <= 0.25, "risk was {}", report.risk_score);
+        assert!(
+            report.probability > 0.4 && report.probability < 0.8,
+            "probability was {}",
+            report.probability
+        );
+        assert!(report.probability_formula.contains("0.6 + 0.4"));
+        assert!(report.summary.contains("покрытие"));
+    }
+
+    #[test]
     fn model_error_fails_analysis_without_fallback_report() {
         struct Broken;
         impl LlmConnector for Broken {
@@ -773,7 +823,7 @@ mod tests {
             ..ConnectorSettings::default()
         };
         let error = analyze(&document(), &members(), &settings).unwrap_err();
-        assert!(error.contains("API-ключ"), "unexpected error: {error}");
+        assert!(error.contains("ключ доступа"), "unexpected error: {error}");
     }
 
     #[test]

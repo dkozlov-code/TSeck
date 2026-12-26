@@ -22,7 +22,7 @@ pub fn render_pdf_preview(report: &AnalysisReport) -> Result<PdfPreview, String>
     let compiled = engine.compile::<typst_layout::PagedDocument>();
     let document = compiled.output.map_err(|error| {
         format!(
-            "Typst не смог собрать отчёт: {error}{}",
+            "Не удалось собрать отчёт: {error}{}",
             if compiled.warnings.is_empty() {
                 String::new()
             } else {
@@ -31,7 +31,7 @@ pub fn render_pdf_preview(report: &AnalysisReport) -> Result<PdfPreview, String>
         )
     })?;
     let pdf = typst_pdf::pdf(&document, &typst_pdf::PdfOptions::default())
-        .map_err(|error| format!("Typst PDF: {error:?}"))?;
+        .map_err(|error| format!("Не удалось сохранить PDF: {error:?}"))?;
     let page_svgs = document
         .pages()
         .iter()
@@ -75,19 +75,18 @@ pub fn render_typst(report: &AnalysisReport) -> String {
          #v(5pt)\n\
          #text(size: 19pt, weight: \"bold\", fill: bright)[Отчёт о выполнимости ТЗ]\n\
          #v(4pt)\n\
-         #text(size: 8.5pt, fill: muted)[{} · сформирован {} · оценщик: {}]\n\
+         #text(size: 8.5pt, fill: muted)[{} · сформирован {}]\n\
          #v(10pt)\n",
         escape(&report.document_name),
-        escape(&human_date(&report.generated_at)),
-        escape(&report.provider)
+        escape(&human_date(&report.generated_at))
     ));
 
     // KPI cards.
     out.push_str(&format!(
         "#grid(columns: (1fr, 1fr, 1fr, 1fr), column-gutter: 9pt,\n\
          card(\"Трудозатраты\", \"{:.1} ч\", \"по {} направлениям\"),\n\
-         card(\"Вероятность выполнения\", \"{:.0}%\", \"покрытие × уверенность × риски\"),\n\
-         card(\"Уверенность\", \"{:.0}%\", \"покрытие требований {:.0}%\"),\n\
+         card(\"Вероятность выполнения\", \"{:.0}%\", \"с учётом рисков и уверенности\"),\n\
+         card(\"Уверенность\", \"{:.0}%\", \"учтено требований {:.0}%\"),\n\
          card(\"Риски и несоответствия\", \"{}\", \"{} риск. · {} несоответ.\"),\n\
          )\n",
         report.total_hours,
@@ -105,10 +104,8 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     ));
 
     out.push_str(&format!(
-        "#v(10pt)\n#block(fill: paper, stroke: 0.7pt + hairline, radius: 5pt, inset: 10pt, width: 100%)[#text(fill: bright)[{}]]\n\
-         #v(3pt)\n#text(size: 7.5pt, fill: muted)[Формула: {}]\n",
-        escape(&report.summary),
-        escape(&report.probability_formula)
+        "#v(10pt)\n#block(fill: paper, stroke: 0.7pt + hairline, radius: 5pt, inset: 10pt, width: 100%)[#text(fill: bright)[{}]]\n",
+        escape(&report.summary)
     ));
 
     section_title(&mut out, "Часы по направлениям");
@@ -223,7 +220,7 @@ pub fn render_typst(report: &AnalysisReport) -> String {
             let color = severity_color(risk.severity);
             out.push_str(&format!(
                 "#block(width: 100%, fill: surface, stroke: (left: 2pt + {}), radius: 4pt, inset: (left: 10pt, right: 9pt, y: 8pt), above: 8pt, below: 8pt)[\n\
-                 #text(weight: \"bold\", fill: bright)[{}] #text(size: 7.5pt, fill: {})[· риск {}]\n\
+                 #text(weight: \"bold\", fill: bright)[{}] #text(size: 7.5pt, fill: {})[· {} риск]\n\
                  #v(3pt)\n{}\n{}\
                  ]\n",
                 color,
@@ -260,17 +257,18 @@ pub fn render_typst(report: &AnalysisReport) -> String {
 
     section_title(&mut out, "Методика и ограничения");
     out.push_str(&format!(
-        "Оценка часов по направлениям и риски сформированы на основе текста технического задания; \
-         каждая оценка и каждый риск привязаны к цитате с номером строки и, для PDF, страницы.\n\
+        "Оценка часов по направлениям, список работ, риски и несоответствия подготовлены по тексту \
+         технического задания и профилю команды. Каждая оценка и каждый риск привязаны к цитате \
+         с номером строки и, для PDF, страницы.\n\
          #v(4pt)\n\
-         Покрытие: {:.2} · уверенность: {:.2} · риск: {:.2} · вероятность: {:.3}.\n",
-        report.coverage, report.confidence, report.risk_score, report.probability
+         Покрытие требований: {:.0}% · уверенность оценки: {:.0}% · вероятность выполнения: {:.0}%.\n",
+        report.coverage * 100.0,
+        report.confidence * 100.0,
+        report.probability * 100.0
     ));
     out.push_str(
-        "Оценка часов, список фич, риски и несоответствия сформированы выбранной языковой моделью \
-         по тексту ТЗ и профилю команды. Модель обязана вернуть структурированный JSON; при ошибке \
-         модели анализ не сохраняется, резервные оценки не подставляются. Оценка не заменяет \
-         договорную экспертизу и служит для раннего выявления рисков.\n",
+        "Оценка носит рекомендательный характер, помогает заранее увидеть риски и не заменяет \
+         договорную экспертизу.\n",
     );
     out
 }
@@ -396,6 +394,7 @@ mod tests {
         let report = sample_report();
         let source = render_typst(&report);
         assert!(source.contains("Отчёт о выполнимости ТЗ"));
+        assert!(!source.contains("оценщик"));
         assert!(source.contains("Часы по направлениям"));
         assert!(source.contains("Риски и противоречия"));
         assert!(source.contains("Несоответствия профилю команды"));

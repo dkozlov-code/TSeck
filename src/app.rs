@@ -151,7 +151,6 @@ struct CliProbeState {
 struct DocumentViewerState {
     line_start: usize,
     line_end: usize,
-    block_id: usize,
     quote: String,
 }
 
@@ -212,7 +211,7 @@ impl TseckApp {
             Ok(store) => store,
             Err(open_error) => {
                 error = Some(format!(
-                    "Не удалось открыть базу данных: {open_error}. Используется временная."
+                    "Не удалось открыть локальные данные: {open_error}. Используется временное хранилище."
                 ));
                 let fallback = std::env::temp_dir().join("tseck-fallback.db");
                 Store::open(&fallback).unwrap_or_else(|fallback_error| {
@@ -228,7 +227,7 @@ impl TseckApp {
         let active_document = documents
             .first()
             .and_then(|info| store.get_document(info.id).ok().flatten());
-        let analysis = active_document.as_ref().and_then(|document| {
+        let mut analysis = active_document.as_ref().and_then(|document| {
             store
                 .latest_analysis_for_document(document.id)
                 .unwrap_or_else(|load_error| {
@@ -236,6 +235,9 @@ impl TseckApp {
                     None
                 })
         });
+        if let (Some(document), Some(report)) = (active_document.as_ref(), analysis.as_mut()) {
+            analysis::refresh_report_metrics(report, document, &members);
+        }
         let selected_direction = analysis.as_ref().and_then(default_direction);
         let app = Self {
             store,
@@ -457,7 +459,6 @@ impl TseckApp {
         self.document_viewer = Some(DocumentViewerState {
             line_start,
             line_end,
-            block_id: citation.block_id,
             quote: citation.quote.clone(),
         });
         cx.notify();
@@ -483,7 +484,7 @@ impl TseckApp {
 
     fn complete_onboarding(&mut self, cx: &mut Context<Self>) {
         match llm::build_connector(&self.settings) {
-            Ok(connector) => {
+            Ok(_) => {
                 match self
                     .store
                     .save_settings(&self.settings)
@@ -495,7 +496,7 @@ impl TseckApp {
                         self.focused_field = None;
                         self.model_menu_open = false;
                         self.tab = Tab::Dashboard;
-                        self.status = Some(format!("Модель подключена: {}", connector.name()));
+                        self.status = Some("Подключение готово".to_string());
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -517,9 +518,9 @@ impl TseckApp {
         ] {
             let selected = self.settings.provider == provider;
             let description = match provider {
-                LlmProvider::OpenAi => "OpenAI, шлюз или локальный сервер",
-                LlmProvider::OpenCode => "Провайдеры и модели из opencode",
-                LlmProvider::ChatGpt => "Подписка ChatGPT через Codex CLI",
+                LlmProvider::OpenAi => "Сервис OpenAI или совместимый адрес",
+                LlmProvider::OpenCode => "Ваши модели из OpenCode",
+                LlmProvider::ChatGpt => "ChatGPT через Codex",
             };
             let hover_bg = t.bg_layer_02;
             let card_border = if selected {
@@ -552,7 +553,7 @@ impl TseckApp {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(t.text_base))
-                            .child(provider.title()),
+                            .child(provider.connection_title()),
                     )
                     .child(
                         div()
@@ -591,7 +592,7 @@ impl TseckApp {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(t.text_faint))
-                            .child("ПОДКЛЮЧЕНИЕ МОДЕЛИ"),
+                            .child("ПОДКЛЮЧЕНИЕ"),
                     )
                     .child(
                         div()
@@ -606,7 +607,7 @@ impl TseckApp {
                             .whitespace_normal()
                             .text_sm()
                             .text_color(rgb(t.text_muted))
-                            .child("Модель нужна для анализа ТЗ и ответов на вопросы. Способ подключения можно изменить позже в «Настройках»."),
+                            .child("Чтобы анализировать ТЗ и отвечать на вопросы, выберите способ подключения. Его можно изменить позже в «Настройках»."),
                     ),
             )
             .child(providers)
@@ -839,14 +840,11 @@ impl TseckApp {
                     self.focused_field = None;
                     self.error = None;
                     self.model_menu_open = false;
-                    self.status = Some(format!(
-                        "Настройки сохранены: {}",
-                        self.settings.display_label()
-                    ));
+                    self.status = Some("Настройки сохранены".to_string());
                 }
                 Err(error) => self.error = Some(error),
             },
-            Err(error) => self.error = Some(format!("Проверьте настройки коннектора: {error}")),
+            Err(error) => self.error = Some(format!("Проверьте настройки подключения: {error}")),
         }
         cx.notify();
     }
@@ -928,13 +926,17 @@ impl TseckApp {
     fn select_document(&mut self, id: i64, cx: &mut Context<Self>) {
         match self.store.get_document(id) {
             Ok(Some(document)) => {
-                self.analysis =
+                let mut analysis =
                     self.store
                         .latest_analysis_for_document(id)
                         .unwrap_or_else(|error| {
                             self.error = Some(error);
                             None
                         });
+                if let Some(report) = analysis.as_mut() {
+                    analysis::refresh_report_metrics(report, &document, &self.members);
+                }
+                self.analysis = analysis;
                 self.status = Some(format!("Открыт документ «{}»", document.name));
                 self.active_document = Some(document);
                 self.error = None;
@@ -986,6 +988,11 @@ impl TseckApp {
                             .latest_analysis_for_document(document.id)
                             .unwrap_or(None)
                     });
+                    if let (Some(document), Some(report)) =
+                        (self.active_document.as_ref(), self.analysis.as_mut())
+                    {
+                        analysis::refresh_report_metrics(report, document, &self.members);
+                    }
                     self.selected_direction = self.analysis.as_ref().and_then(default_direction);
                 }
             }
@@ -1076,10 +1083,7 @@ impl TseckApp {
             current: 0,
             total: 0,
             title: "Запуск анализа".to_string(),
-            detail: format!(
-                "Проверяю подключение модели: {}",
-                self.settings.display_label()
-            ),
+            detail: "Проверяю подключение и готовлю оценку".to_string(),
             steps: Vec::new(),
         });
         cx.notify();
@@ -1824,10 +1828,9 @@ impl TseckApp {
                         .whitespace_normal()
                         .text_xs()
                         .text_color(rgb(t.text_faint))
-                        .child(format!(
-                            "Модель: {}. Нажмите «Запустить анализ» — модель оценит фичи, часы по направлениям, риски и несоответствия профилю.",
-                            self.settings.display_label()
-                        )),
+                        .child(
+                            "Нажмите «Запустить анализ» — приложение оценит фичи, часы по направлениям, риски и несоответствия профилю.",
+                        ),
                 );
             return page.child(content.child(fade_up(format!("dash-empty-{doc_id}"), card)));
         };
@@ -1920,15 +1923,6 @@ impl TseckApp {
                                 .text_xs()
                                 .text_color(rgb(t.text_base))
                                 .child(prob_hint),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .whitespace_normal()
-                                .text_xs()
-                                .text_color(rgb(t.text_faint))
-                                .child(format!("модель: {}", report.provider)),
                         ),
                 ),
         );
@@ -2222,7 +2216,7 @@ impl TseckApp {
                         div()
                             .text_xs()
                             .text_color(rgb(t.text_muted))
-                            .child("Модель не выделила отдельные фичи для этого направления."),
+                            .child("Для этого направления отдельные работы не выделены."),
                     );
                 } else {
                     for (index, requirement) in items.iter().enumerate() {
@@ -2449,7 +2443,7 @@ impl TseckApp {
                 div()
                     .text_sm()
                     .text_color(rgb(t.text_muted))
-                    .child("Явных рисков и противоречий модель не нашла"),
+                    .child("Явных рисков и противоречий не найдено"),
             );
         } else {
             for risk in &report.risks {
@@ -2516,7 +2510,7 @@ impl TseckApp {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Методика и вероятность"),
+                    .child("Как рассчитана оценка"),
             )
             .child(
                 div()
@@ -2532,22 +2526,16 @@ impl TseckApp {
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
-                    .p_3()
-                    .rounded(px(RADIUS_ROW))
-                    .bg(rgb(t.bg_layer_02))
-                    .font_family(theme::FONT_MONO)
                     .text_xs()
                     .text_color(rgb(t.text_faint))
-                    .child(report.probability_formula.clone()),
+                    .child("Вероятность учитывает полноту оценки, уверенность и выявленные риски. Оценка носит рекомендательный характер и не заменяет договорную экспертизу."),
             )
-            .child(div().text_xs().text_color(rgb(t.text_faint)).child(format!(
-                        "{} · {}",
-                        report.provider,
-                        report
-                            .generated_at
-                            .get(..19)
-                            .unwrap_or(&report.generated_at)
-                    )));
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(t.text_faint))
+                    .child(format!("Оценка от {}", document_date_label(&report.generated_at))),
+            );
 
         let details = div()
             .w_full()
@@ -2571,10 +2559,7 @@ impl TseckApp {
     }
 
     fn render_documents(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = page_column(
-            "Документы",
-            "PDF с текстовым слоем, DOCX, Markdown, HTML и текст",
-        );
+        let page = page_column("Документы", "PDF, DOCX, Markdown, HTML и обычный текст");
         let drop_listener = cx.listener(|this, paths: &ExternalPaths, _, cx| {
             this.import_paths(paths.paths().to_vec(), cx);
         });
@@ -2715,7 +2700,7 @@ impl TseckApp {
                                 .text_sm()
                                 .text_color(rgb(theme::active().text_muted))
                                 .child(
-                                    "Файл остаётся на этом устройстве. Поддерживаются PDF с текстовым слоем, DOCX, Markdown, HTML и текст.",
+                                    "Файл остаётся на этом устройстве. Поддерживаются PDF, DOCX, Markdown, HTML и обычный текст.",
                                 ),
                         )
                         .child(
@@ -2725,7 +2710,7 @@ impl TseckApp {
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(rgb(theme::active().text_muted))
-                                .child("Сканы (PDF без текстового слоя) пока не поддерживаются"),
+                                .child("Сканы и изображения пока не поддерживаются"),
                         ),
                 )
                 .child(div().flex_none().child(choose))
@@ -3187,7 +3172,7 @@ impl TseckApp {
                     .whitespace_normal()
                     .text_xs()
                     .text_color(rgb(t.text_faint))
-                    .child("Отчёт оформлен в светлой теме для печати. Сохранение откроет системный диалог выбора пути."),
+                    .child("Отчёт оформлен в светлой теме для печати. При сохранении откроется окно выбора папки."),
             )
             .child(
                 div()
@@ -3261,18 +3246,17 @@ impl TseckApp {
         let Some(document) = &self.active_document else {
             return div();
         };
-        let (line_start, line_end, block_id, quote) = self
+        let (line_start, line_end, quote) = self
             .document_viewer
             .as_ref()
             .map(|viewer| {
                 (
                     viewer.line_start,
                     viewer.line_end.max(viewer.line_start),
-                    viewer.block_id,
                     viewer.quote.clone(),
                 )
             })
-            .unwrap_or((1, 1, 0, String::new()));
+            .unwrap_or((1, 1, String::new()));
         let lines: Vec<&str> = document.markdown.lines().collect();
         let total_lines = lines.len().max(1);
         let viewer_height = 540.0f32;
@@ -3463,11 +3447,10 @@ impl TseckApp {
                             .child(format!("Документ · {}", document.name)),
                     )
                     .child(div().text_xs().text_color(rgb(t.text_muted)).child(format!(
-                        "Строки {}–{} · блок №{} · {}",
+                        "Строки {}–{} · «{}»",
                         line_start,
                         line_end,
-                        block_id,
-                        crate::document::truncate_chars(&quote, 120)
+                        crate::document::truncate_chars(&quote, 140)
                     ))),
             )
             .child(close_button);
@@ -3595,11 +3578,7 @@ impl TseckApp {
                     .font_family(theme::FONT_MONO)
                     .text_xs()
                     .text_color(rgb(theme::active().text_faint))
-                    .child(if entry.answer.used_llm {
-                        "Ответ модели по фрагментам ТЗ"
-                    } else {
-                        "Ответ по тексту ТЗ"
-                    }),
+                    .child("Ответ по документу"),
             );
             history = history.child(card);
         }
@@ -3948,7 +3927,7 @@ impl TseckApp {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = page_column("Настройки", "Подключение модели и параметры оценки");
+        let page = page_column("Настройки", "Подключение и параметры анализа");
         let mut providers = div().flex().flex_wrap().gap_3();
         for provider in [
             LlmProvider::OpenAi,
@@ -3958,7 +3937,7 @@ impl TseckApp {
             let selected = self.settings.provider == provider;
             providers = providers.child(ui_button(
                 provider.key(),
-                provider.title(),
+                provider.connection_title(),
                 selected,
                 self.busy,
                 cx.listener(move |this, _: &ClickEvent, _, cx| this.select_provider(provider, cx)),
@@ -3997,7 +3976,7 @@ impl TseckApp {
                     .text_xs()
                     .whitespace_normal()
                     .text_color(rgb(theme::active().text_muted))
-                    .child("Секреты не отправляются в отчёт и не покидают устройство, кроме прямого запроса к выбранному вами API. Для opencode/ChatGPT запросы идут через локальные CLI."),
+                    .child("Ключи и настройки хранятся только на этом устройстве и не попадают в отчёт."),
             )
     }
 }
@@ -4130,6 +4109,9 @@ fn self_after_import(
             .store
             .latest_analysis_for_document(document.id)
             .unwrap_or(None);
+        if let Some(report) = app.analysis.as_mut() {
+            analysis::refresh_report_metrics(report, &document, &app.members);
+        }
         app.selected_direction = app.analysis.as_ref().and_then(default_direction);
         app.tab = Tab::Documents;
     }
@@ -4210,7 +4192,7 @@ fn provider_form(
                 .child(ui_field(
                     cx,
                     FieldId::OpenAiUrl,
-                    "Base URL (OpenAI-совместимый)",
+                    "Адрес сервиса",
                     &settings.openai_base_url,
                     "https://api.openai.com/v1",
                     focused == Some(FieldId::OpenAiUrl),
@@ -4235,11 +4217,11 @@ fn provider_form(
                         .child(ui_field(
                             cx,
                             FieldId::OpenAiKey,
-                            "API-ключ (необязательно для локальных endpoint'ов)",
+                            "Ключ доступа (необязательно для локального сервиса)",
                             &settings.openai_api_key,
                             "sk-…",
                             focused == Some(FieldId::OpenAiKey),
-                            Some("Если поле пустое, используется переменная окружения OPENAI_API_KEY. Ключ хранится на этом устройстве."),
+                            Some("Если поле пустое, ключ берётся из системных настроек. Ключ хранится только на этом устройстве."),
                         )),
                 );
         }
@@ -4260,7 +4242,7 @@ fn provider_form(
                         .whitespace_normal()
                         .text_xs()
                         .text_color(rgb(theme::active().text_muted))
-                        .child("Установите и авторизуйте `opencode` (`opencode auth login`), затем выберите модель из списка выше. TSeck запускает `opencode run` с вашими провайдерами; путь к программе можно задать через TSCEK_OPENCODE_BIN."),
+                        .child("Установите OpenCode и авторизуйтесь в нём, затем выберите модель из списка выше. TSeck использует ваше подключение."),
                 );
         }
         LlmProvider::ChatGpt => {
@@ -4280,7 +4262,7 @@ fn provider_form(
                         .whitespace_normal()
                         .text_xs()
                         .text_color(rgb(theme::active().text_muted))
-                        .child("Установите `codex` и выполните вход в ChatGPT (Plus/Pro/Team), затем выберите модель из списка выше или оставьте модель по умолчанию. Путь к программе можно задать через TSCEK_CODEX_BIN."),
+                        .child("Установите Codex и войдите в ChatGPT, затем выберите модель из списка выше или оставьте модель по умолчанию."),
                 );
         }
     }
@@ -4316,7 +4298,7 @@ fn cli_probe_card(
                     div()
                         .text_xs()
                         .text_color(rgb(t.text_base))
-                        .child("Проверяю CLI…"),
+                        .child("Проверяю подключение…"),
                 ),
         );
     } else if let Some(probe) = &state.probe {
@@ -4326,9 +4308,9 @@ fn cli_probe_card(
             t.danger_fg
         };
         let label = if probe.available {
-            format!("CLI доступен: {}", probe.program)
+            "Подключение доступно".to_string()
         } else {
-            format!("CLI недоступен: {}", probe.program)
+            "Подключение недоступно".to_string()
         };
         head = head.child(
             div()
@@ -4352,7 +4334,7 @@ fn cli_probe_card(
             div()
                 .text_xs()
                 .text_color(rgb(t.text_muted))
-                .child("CLI ещё не проверялся"),
+                .child("Подключение ещё не проверено"),
         );
     }
     let retry = ui_button(
@@ -4364,15 +4346,6 @@ fn cli_probe_card(
     );
     card = card.child(head.child(div().flex_none().child(retry)));
     if let Some(probe) = &state.probe {
-        if let Some(version) = &probe.version {
-            card = card.child(
-                div()
-                    .font_family(theme::FONT_MONO)
-                    .text_xs()
-                    .text_color(rgb(t.text_faint))
-                    .child(format!("Версия: {}", version)),
-            );
-        }
         if probe.available {
             if let Some(error) = &probe.models_error {
                 card = card.child(
@@ -4382,7 +4355,7 @@ fn cli_probe_card(
                         .whitespace_normal()
                         .text_xs()
                         .text_color(rgb(t.warning_fg))
-                        .child(format!("Модели: {}", error)),
+                        .child(format!("Не удалось получить список моделей: {}", error)),
                 );
             } else {
                 card = card.child(
@@ -4428,7 +4401,7 @@ fn cli_model_picker(
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(t.text_faint))
             .whitespace_normal()
-            .child("Модель CLI"),
+            .child("Модель"),
     );
     let mut picker_box = div().relative().w_full().min_w(px(0.0)).flex().flex_col();
     picker_box = picker_box.child(
@@ -4501,7 +4474,7 @@ fn cli_model_picker(
             cx,
             provider,
             String::new(),
-            "По умолчанию (из настроек CLI)".to_string(),
+            "По умолчанию".to_string(),
             current.trim().is_empty(),
         ));
         if cli_probe.loading {
@@ -5099,7 +5072,7 @@ fn risk_card(risk: &RiskItem, cx: &mut Context<TseckApp>) -> impl IntoElement {
                         .font_family(theme::FONT_MONO)
                         .text_xs()
                         .text_color(rgb(fg))
-                        .child(format!("риск · {}", risk.severity.title())),
+                        .child(format!("{} риск", risk.severity.title())),
                 ),
         )
         .child(
@@ -5298,8 +5271,13 @@ fn qa_hints() -> impl IntoElement {
         .child(list)
 }
 
-fn document_date_label(iso: &str) -> &str {
-    iso.get(..10).unwrap_or(iso)
+fn document_date_label(iso: &str) -> String {
+    let date = iso.get(..10).unwrap_or(iso);
+    let mut parts = date.split('-');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(year), Some(month), Some(day)) => format!("{day}.{month}.{year}"),
+        _ => date.to_string(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
