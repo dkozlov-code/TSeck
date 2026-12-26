@@ -116,11 +116,6 @@ enum FieldId {
     OpenAiUrl,
     OpenAiModel,
     OpenAiKey,
-    PromptFrontend,
-    PromptBackend,
-    PromptDevOps,
-    PromptQa,
-    PromptAnalytics,
 }
 
 impl FieldId {
@@ -134,33 +129,7 @@ impl FieldId {
             FieldId::OpenAiUrl => "field-openai-url",
             FieldId::OpenAiModel => "field-openai-model",
             FieldId::OpenAiKey => "field-openai-key",
-            FieldId::PromptFrontend => "field-prompt-frontend",
-            FieldId::PromptBackend => "field-prompt-backend",
-            FieldId::PromptDevOps => "field-prompt-devops",
-            FieldId::PromptQa => "field-prompt-qa",
-            FieldId::PromptAnalytics => "field-prompt-analytics",
         }
-    }
-
-    fn prompt_direction(self) -> Option<Direction> {
-        match self {
-            FieldId::PromptFrontend => Some(Direction::Frontend),
-            FieldId::PromptBackend => Some(Direction::Backend),
-            FieldId::PromptDevOps => Some(Direction::DevOps),
-            FieldId::PromptQa => Some(Direction::Qa),
-            FieldId::PromptAnalytics => Some(Direction::Analytics),
-            _ => None,
-        }
-    }
-}
-
-fn prompt_field(direction: Direction) -> FieldId {
-    match direction {
-        Direction::Frontend => FieldId::PromptFrontend,
-        Direction::Backend => FieldId::PromptBackend,
-        Direction::DevOps => FieldId::PromptDevOps,
-        Direction::Qa => FieldId::PromptQa,
-        Direction::Analytics => FieldId::PromptAnalytics,
     }
 }
 
@@ -202,8 +171,6 @@ struct TseckApp {
     settings: ConnectorSettings,
     prompts: llm::PromptSettings,
     prompt_open: Option<Direction>,
-    prompt_cursor: usize,
-    prompt_select_all: bool,
     focus_handle: FocusHandle,
     focused_field: Option<FieldId>,
     new_role: String,
@@ -258,7 +225,9 @@ impl TseckApp {
         let documents = store.list_documents().unwrap_or_default();
         let settings = store.load_settings().unwrap_or_default();
         let prompts = store.load_prompt_settings().unwrap_or_else(|load_error| {
-            error = Some(format!("Не удалось прочитать промпты: {load_error}"));
+            error = Some(format!(
+                "Не удалось прочитать настройки промптов: {load_error}"
+            ));
             llm::PromptSettings::default()
         });
         let theme = store.load_theme().unwrap_or_default().theme();
@@ -288,8 +257,6 @@ impl TseckApp {
             settings,
             prompts,
             prompt_open: None,
-            prompt_cursor: 0,
-            prompt_select_all: false,
             focus_handle,
             focused_field: None,
             new_role: String::new(),
@@ -336,23 +303,11 @@ impl TseckApp {
             FieldId::OpenAiUrl => &mut self.settings.openai_base_url,
             FieldId::OpenAiModel => &mut self.settings.openai_model,
             FieldId::OpenAiKey => &mut self.settings.openai_api_key,
-            FieldId::PromptFrontend => self.prompts.get_mut(Direction::Frontend),
-            FieldId::PromptBackend => self.prompts.get_mut(Direction::Backend),
-            FieldId::PromptDevOps => self.prompts.get_mut(Direction::DevOps),
-            FieldId::PromptQa => self.prompts.get_mut(Direction::Qa),
-            FieldId::PromptAnalytics => self.prompts.get_mut(Direction::Analytics),
         }
     }
 
     fn focus_field(&mut self, field: FieldId, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = self.focused_field != Some(field);
         self.focused_field = Some(field);
-        if changed {
-            self.prompt_select_all = false;
-            if let Some(direction) = field.prompt_direction() {
-                self.prompt_cursor = self.prompts.get(direction).chars().count();
-            }
-        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -377,10 +332,6 @@ impl TseckApp {
         let command = modifiers.platform || modifiers.control;
 
         if command || modifiers.alt {
-            return;
-        }
-        if field.prompt_direction().is_some() {
-            self.handle_prompt_key(field, key, event.keystroke.key_char.as_deref(), cx);
             return;
         }
         if key == "enter" && !self.llm_ready {
@@ -412,144 +363,6 @@ impl TseckApp {
         }
     }
 
-    fn handle_prompt_key(
-        &mut self,
-        field: FieldId,
-        key: &str,
-        typed: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(direction) = field.prompt_direction() else {
-            return;
-        };
-        if key == "escape" {
-            self.focused_field = None;
-            self.prompt_select_all = false;
-            cx.notify();
-            return;
-        }
-        let current = self.prompts.get(direction).to_string();
-        let len = current.chars().count();
-        let cursor = self.prompt_cursor.min(len);
-        match key {
-            "left" => {
-                self.prompt_cursor = cursor.saturating_sub(1);
-                self.prompt_select_all = false;
-                cx.notify();
-                return;
-            }
-            "right" => {
-                self.prompt_cursor = (cursor + 1).min(len);
-                self.prompt_select_all = false;
-                cx.notify();
-                return;
-            }
-            "up" | "down" => {
-                self.prompt_cursor = move_prompt_cursor_vertical(&current, cursor, key == "up");
-                self.prompt_select_all = false;
-                cx.notify();
-                return;
-            }
-            "home" | "end" => {
-                let chars: Vec<char> = current.chars().collect();
-                let (line_start, line_end) = prompt_line_bounds(&chars, cursor);
-                self.prompt_cursor = if key == "home" { line_start } else { line_end };
-                self.prompt_select_all = false;
-                cx.notify();
-                return;
-            }
-            "backspace" => {
-                if !self.prompt_select_all && cursor == 0 {
-                    return;
-                }
-                let range = if self.prompt_select_all {
-                    None
-                } else {
-                    Some((
-                        char_to_byte_index(&current, cursor - 1),
-                        char_to_byte_index(&current, cursor),
-                    ))
-                };
-                self.record_undo(field);
-                let replace_all = self.prompt_select_all;
-                self.prompt_select_all = false;
-                if replace_all {
-                    self.prompts.get_mut(direction).clear();
-                    self.prompt_cursor = 0;
-                } else if let Some((start, end)) = range {
-                    self.prompts
-                        .get_mut(direction)
-                        .replace_range(start..end, "");
-                    self.prompt_cursor = cursor - 1;
-                }
-                cx.notify();
-                return;
-            }
-            "delete" => {
-                if !self.prompt_select_all && cursor >= len {
-                    return;
-                }
-                let range = if self.prompt_select_all {
-                    None
-                } else {
-                    Some((
-                        char_to_byte_index(&current, cursor),
-                        char_to_byte_index(&current, cursor + 1),
-                    ))
-                };
-                self.record_undo(field);
-                let replace_all = self.prompt_select_all;
-                self.prompt_select_all = false;
-                if replace_all {
-                    self.prompts.get_mut(direction).clear();
-                    self.prompt_cursor = 0;
-                } else if let Some((start, end)) = range {
-                    self.prompts
-                        .get_mut(direction)
-                        .replace_range(start..end, "");
-                    self.prompt_cursor = cursor;
-                }
-                cx.notify();
-                return;
-            }
-            "enter" => {
-                self.record_undo(field);
-                self.insert_prompt_field(field, "\n");
-                cx.notify();
-                return;
-            }
-            _ => {}
-        }
-        if let Some(typed) = typed
-            && !typed.is_empty()
-            && !typed.chars().any(char::is_control)
-        {
-            self.record_undo(field);
-            self.insert_prompt_field(field, typed);
-            cx.notify();
-        }
-    }
-
-    fn insert_prompt_field(&mut self, field: FieldId, insert: &str) {
-        let mut cursor = self.prompt_cursor;
-        let mut replace_all = self.prompt_select_all;
-        {
-            let value = self.field_value_mut(field);
-            insert_prompt_text(value, &mut cursor, insert, &mut replace_all);
-        }
-        self.prompt_cursor = cursor;
-        self.prompt_select_all = replace_all;
-    }
-
-    fn select_all_field(&mut self, cx: &mut Context<Self>) {
-        if let Some(field) = self.focused_field
-            && field.prompt_direction().is_some()
-        {
-            self.prompt_select_all = true;
-            cx.notify();
-        }
-    }
-
     fn record_undo(&mut self, field: FieldId) {
         let snapshot = self.field_value_mut(field).clone();
         self.undo_stack.push((field, snapshot));
@@ -567,7 +380,6 @@ impl TseckApp {
         self.redo_stack.push((field, current));
         *self.field_value_mut(field) = previous;
         self.focused_field = Some(field);
-        self.clamp_prompt_cursor(field);
         cx.notify();
     }
 
@@ -579,16 +391,7 @@ impl TseckApp {
         self.undo_stack.push((field, current));
         *self.field_value_mut(field) = next;
         self.focused_field = Some(field);
-        self.clamp_prompt_cursor(field);
         cx.notify();
-    }
-
-    fn clamp_prompt_cursor(&mut self, field: FieldId) {
-        if let Some(direction) = field.prompt_direction() {
-            let len = self.prompts.get(direction).chars().count();
-            self.prompt_cursor = self.prompt_cursor.min(len);
-            self.prompt_select_all = false;
-        }
     }
 
     fn select_provider(&mut self, provider: LlmProvider, cx: &mut Context<Self>) {
@@ -936,10 +739,6 @@ impl TseckApp {
         if cut {
             self.record_undo(field);
             self.field_value_mut(field).clear();
-            if field.prompt_direction().is_some() {
-                self.prompt_cursor = 0;
-                self.prompt_select_all = false;
-            }
         }
         cx.notify();
     }
@@ -949,18 +748,10 @@ impl TseckApp {
             return;
         };
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            if field.prompt_direction().is_some() {
-                let clean = sanitize_prompt_text(&text);
-                if !clean.is_empty() {
-                    self.record_undo(field);
-                    self.insert_prompt_field(field, &clean);
-                }
-            } else {
-                let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
-                if !clean.is_empty() {
-                    self.record_undo(field);
-                    self.field_value_mut(field).push_str(&clean);
-                }
+            let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
+            if !clean.is_empty() {
+                self.record_undo(field);
+                self.field_value_mut(field).push_str(&clean);
             }
         }
         cx.notify();
@@ -1063,13 +854,7 @@ impl TseckApp {
         match self.store.save_prompt_settings(&self.prompts) {
             Ok(()) => {
                 self.error = None;
-                self.status = Some("Промпты сохранены".to_string());
-                if let Ok(loaded) = self.store.load_prompt_settings() {
-                    self.prompts = loaded;
-                    if let Some(field) = self.focused_field {
-                        self.clamp_prompt_cursor(field);
-                    }
-                }
+                self.status = Some("Параметры промптов сохранены".to_string());
             }
             Err(error) => self.error = Some(error),
         }
@@ -1078,8 +863,6 @@ impl TseckApp {
 
     fn reset_prompt(&mut self, direction: Direction, cx: &mut Context<Self>) {
         self.prompts.reset(direction);
-        self.prompt_cursor = self.prompts.get(direction).chars().count();
-        self.prompt_select_all = false;
         match self.store.save_prompt_settings(&self.prompts) {
             Ok(()) => {
                 self.error = None;
@@ -1092,12 +875,6 @@ impl TseckApp {
 
     fn reset_all_prompts(&mut self, cx: &mut Context<Self>) {
         self.prompts.reset_all();
-        if let Some(field) = self.focused_field {
-            self.clamp_prompt_cursor(field);
-        } else {
-            self.prompt_cursor = 0;
-        }
-        self.prompt_select_all = false;
         match self.store.save_prompt_settings(&self.prompts) {
             Ok(()) => {
                 self.error = None;
@@ -4193,13 +3970,13 @@ impl TseckApp {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Промпты направлений"),
+                                    .child("Настройки промптов"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(t.text_muted))
-                                    .child("Можно изменить инструкции для каждого направления. Изменения применяются при следующем анализе."),
+                                    .child("Безопасные параметры оценки для каждого направления. Изменения применяются при следующем анализе."),
                             ),
                     )
                     .child(ui_button(
@@ -4213,19 +3990,14 @@ impl TseckApp {
         for direction in Direction::ALL {
             let open = self.prompt_open == Some(direction);
             let custom = self.prompts.is_custom(direction);
-            let field = prompt_field(direction);
-            let toggle = cx.listener(move |this, _: &ClickEvent, window, cx| {
-                if this.prompt_open == Some(direction) {
-                    this.prompt_open = None;
-                    if this.focused_field == Some(field) {
-                        this.focused_field = None;
-                    }
-                    this.prompt_select_all = false;
-                    cx.notify();
+            let config = self.prompts.config(direction);
+            let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.prompt_open = if this.prompt_open == Some(direction) {
+                    None
                 } else {
-                    this.prompt_open = Some(direction);
-                    this.focus_field(field, window, cx);
-                }
+                    Some(direction)
+                };
+                cx.notify();
             });
             let title_row = div()
                 .id(format!("prompt-toggle-{}", direction.key()))
@@ -4293,56 +4065,174 @@ impl TseckApp {
                         .child(reset_button),
                 );
             if open {
-                let focused = self.focused_field == Some(field);
-                let value = self.prompts.get(direction);
-                let cursor = self.prompt_cursor.min(value.chars().count());
-                let display = if focused {
-                    let byte_index = char_to_byte_index(value, cursor);
-                    format!("{}|{}", &value[..byte_index], &value[byte_index..])
-                } else {
-                    value.to_string()
-                };
-                let editor = div()
-                    .id(format!("prompt-editor-{}", direction.key()))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .min_h(px(180.0))
-                    .p_4()
-                    .bg(rgb(t.bg_input))
-                    .border_1()
-                    .border_color(rgb(if focused {
-                        t.text_accent
-                    } else {
-                        t.border_base
-                    }))
-                    .rounded(px(RADIUS_ROW))
-                    .cursor_text()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.focus_field(field, window, cx);
-                    }))
+                let down_disabled = self.busy || config.buffer_percent == 0;
+                let up_disabled = self.busy || config.buffer_percent >= 40;
+                let buffer_controls = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui_button(
+                        format!("prompt-buffer-down-{}", direction.key()),
+                        "−",
+                        false,
+                        down_disabled,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let config = this.prompts.config_mut(direction);
+                            config.buffer_percent = config.buffer_percent.saturating_sub(5);
+                            cx.notify();
+                        }),
+                    ))
                     .child(
                         div()
-                            .w_full()
-                            .min_w(px(0.0))
+                            .h(px(34.0))
+                            .min_w(px(64.0))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(RADIUS_ROW))
+                            .bg(rgb(t.bg_layer_01))
+                            .border_1()
+                            .border_color(rgb(t.border_base))
                             .font_family(theme::FONT_MONO)
-                            .text_xs()
-                            .text_color(rgb(t.text_base))
-                            .whitespace_normal()
-                            .child(display),
-                    );
+                            .text_sm()
+                            .child(format!("{}%", config.buffer_percent)),
+                    )
+                    .child(ui_button(
+                        format!("prompt-buffer-up-{}", direction.key()),
+                        "+",
+                        false,
+                        up_disabled,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let config = this.prompts.config_mut(direction);
+                            config.buffer_percent = (config.buffer_percent + 5).min(40);
+                            cx.notify();
+                        }),
+                    ));
+                let mut risk_row = div().flex().flex_wrap().items_center().gap_2();
+                for mode in llm::RiskMode::ALL {
+                    let mode_key = match mode {
+                        llm::RiskMode::Explicit => "explicit",
+                        llm::RiskMode::Balanced => "balanced",
+                        llm::RiskMode::Cautious => "cautious",
+                    };
+                    risk_row = risk_row.child(ui_button(
+                        format!("prompt-risk-{}-{}", direction.key(), mode_key),
+                        mode.title(),
+                        config.risk_mode == mode,
+                        self.busy,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.prompts.config_mut(direction).risk_mode = mode;
+                            cx.notify();
+                        }),
+                    ));
+                }
+                let mut confidence_row = div().flex().flex_wrap().items_center().gap_2();
+                for mode in llm::ConfidenceMode::ALL {
+                    let mode_key = match mode {
+                        llm::ConfidenceMode::Conservative => "conservative",
+                        llm::ConfidenceMode::Balanced => "balanced",
+                        llm::ConfidenceMode::High => "high",
+                    };
+                    confidence_row = confidence_row.child(ui_button(
+                        format!("prompt-confidence-{}-{}", direction.key(), mode_key),
+                        mode.title(),
+                        config.confidence_mode == mode,
+                        self.busy,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.prompts.config_mut(direction).confidence_mode = mode;
+                            cx.notify();
+                        }),
+                    ));
+                }
+                let preview = self.prompts.rules_prompt(direction);
                 block = block.child(
                     div()
-                        .p_3()
-                        .pt_0()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .child(editor)
+                        .gap_4()
+                        .p_3()
+                        .pt_0()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(t.text_muted))
-                                .child("Стрелки — перемещение курсора, Enter — новая строка, Cmd+A — выделить всё, Cmd+V — вставить."),
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_muted))
+                                        .child("Запас на неопределённость"),
+                                )
+                                .child(buffer_controls)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .text_xs()
+                                        .text_color(rgb(t.text_muted))
+                                        .child("Если деталей в ТЗ не хватает, запас добавляется в часы, а не в риски."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_muted))
+                                        .child("Риски в ТЗ"),
+                                )
+                                .child(risk_row),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_muted))
+                                        .child("Диапазон уверенности"),
+                                )
+                                .child(confidence_row),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_muted))
+                                        .child("Правила, которые получит оценка"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .p_3()
+                                        .rounded(px(RADIUS_ROW))
+                                        .bg(rgb(t.bg_input))
+                                        .border_1()
+                                        .border_color(rgb(t.border_base))
+                                        .font_family(theme::FONT_MONO)
+                                        .text_xs()
+                                        .text_color(rgb(t.text_muted))
+                                        .whitespace_normal()
+                                        .child(preview),
+                                ),
                         ),
                 );
             }
@@ -4353,27 +4243,15 @@ impl TseckApp {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .gap_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(200.0))
-                        .text_xs()
-                        .text_color(rgb(t.text_muted))
-                        .child("Сохраняйте в промпте требования к структуре ответа, чтобы анализ мог разобрать результат."),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .child(ui_button(
-                            "prompts-save",
-                            "Сохранить промпты",
-                            true,
-                            self.busy,
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.save_prompts(cx)),
-                        )),
-                ),
+                .child(div().flex_none().child(ui_button(
+                    "prompts-save",
+                    "Сохранить настройки промптов",
+                    true,
+                    self.busy,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.save_prompts(cx)),
+                ))),
         )
     }
 
@@ -4474,7 +4352,7 @@ impl Render for TseckApp {
             .on_action(cx.listener(|this, _: &CopyField, _, cx| this.copy_field(false, cx)))
             .on_action(cx.listener(|this, _: &CutField, _, cx| this.copy_field(true, cx)))
             .on_action(cx.listener(|this, _: &PasteField, _, cx| this.paste_field(cx)))
-            .on_action(cx.listener(|this, _: &SelectAllField, _, cx| this.select_all_field(cx)))
+            .on_action(cx.listener(|_, _: &SelectAllField, _, _| {}))
             .on_action(cx.listener(|this, _: &UndoField, _, cx| this.undo_field(cx)))
             .on_action(cx.listener(|this, _: &RedoField, _, cx| this.redo_field(cx)))
             .child(self.render_header())
@@ -5725,85 +5603,6 @@ fn document_date_label(iso: &str) -> String {
     }
 }
 
-fn char_to_byte_index(text: &str, char_index: usize) -> usize {
-    text.char_indices()
-        .nth(char_index)
-        .map(|(index, _)| index)
-        .unwrap_or(text.len())
-}
-
-fn insert_prompt_text(text: &mut String, cursor: &mut usize, insert: &str, replace_all: &mut bool) {
-    if *replace_all {
-        text.clear();
-        *cursor = 0;
-        *replace_all = false;
-    }
-    let len = text.chars().count();
-    let position = (*cursor).min(len);
-    let byte_index = char_to_byte_index(text, position);
-    text.insert_str(byte_index, insert);
-    *cursor = position + insert.chars().count();
-}
-
-fn sanitize_prompt_text(text: &str) -> String {
-    let mut cleaned = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\r' => {}
-            '\n' => cleaned.push('\n'),
-            '\t' => cleaned.push_str("    "),
-            other if other.is_control() => {}
-            other => cleaned.push(other),
-        }
-    }
-    cleaned
-}
-
-fn prompt_line_bounds(chars: &[char], cursor: usize) -> (usize, usize) {
-    let cursor = cursor.min(chars.len());
-    let start = chars[..cursor]
-        .iter()
-        .rposition(|&ch| ch == '\n')
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    let end = chars[cursor..]
-        .iter()
-        .position(|&ch| ch == '\n')
-        .map(|index| cursor + index)
-        .unwrap_or(chars.len());
-    (start, end)
-}
-
-fn move_prompt_cursor_vertical(text: &str, cursor: usize, up: bool) -> usize {
-    let chars: Vec<char> = text.chars().collect();
-    let cursor = cursor.min(chars.len());
-    let (line_start, line_end) = prompt_line_bounds(&chars, cursor);
-    let column = cursor - line_start;
-    if up {
-        if line_start == 0 {
-            return 0;
-        }
-        let previous_end = line_start - 1;
-        let previous_start = chars[..previous_end]
-            .iter()
-            .rposition(|&ch| ch == '\n')
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        (previous_start + column).min(previous_end)
-    } else {
-        if line_end >= chars.len() {
-            return chars.len();
-        }
-        let next_start = line_end + 1;
-        let next_end = chars[next_start..]
-            .iter()
-            .position(|&ch| ch == '\n')
-            .map(|index| next_start + index)
-            .unwrap_or(chars.len());
-        (next_start + column).min(next_end)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn ui_field(
     cx: &mut Context<TseckApp>,
@@ -6186,30 +5985,4 @@ pub fn run() {
         open_main_window(cx);
         cx.activate(true);
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prompt_editing_helpers_insert_replace_and_move_cursor() {
-        let mut text = "abc".to_string();
-        let mut cursor = 3;
-        let mut replace_all = false;
-        insert_prompt_text(&mut text, &mut cursor, "\nxyz", &mut replace_all);
-        assert_eq!(text, "abc\nxyz");
-        assert_eq!(cursor, 7);
-
-        replace_all = true;
-        insert_prompt_text(&mut text, &mut cursor, "new", &mut replace_all);
-        assert_eq!(text, "new");
-        assert_eq!(cursor, 3);
-        assert!(!replace_all);
-
-        assert_eq!(move_prompt_cursor_vertical("one\ntwo", 1, false), 5);
-        assert_eq!(move_prompt_cursor_vertical("one\ntwo", 5, true), 1);
-        assert_eq!(char_to_byte_index("абв", 2), 4);
-        assert_eq!(sanitize_prompt_text("a\r\nb\tc"), "a\nb    c");
-    }
 }

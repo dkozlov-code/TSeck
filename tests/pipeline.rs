@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tseck::analysis;
 use tseck::db::Store;
 use tseck::document;
-use tseck::llm::{LlmConnector, PromptSettings};
+use tseck::llm::{ConfidenceMode, LlmConnector, PromptSettings, RiskMode};
 use tseck::model::{
     BlockKind, ConnectorSettings, Direction, DocumentRecord, LlmProvider, RiskSeverity, TeamMember,
 };
@@ -122,15 +122,20 @@ fn sqlite_store_keeps_profile_settings_documents_and_analysis() {
 
     let mut prompts = PromptSettings::default();
     assert!(!prompts.any_custom());
-    prompts.set(
-        Direction::Backend,
-        "Пользовательский промпт backend".to_string(),
-    );
+    let backend = prompts.config_mut(Direction::Backend);
+    backend.buffer_percent = 30;
+    backend.risk_mode = RiskMode::Balanced;
+    backend.confidence_mode = ConfidenceMode::Conservative;
     store.save_prompt_settings(&prompts).expect("save prompts");
     let loaded_prompts = store.load_prompt_settings().expect("load prompts");
     assert_eq!(
-        loaded_prompts.get(Direction::Backend),
-        "Пользовательский промпт backend"
+        loaded_prompts.config(Direction::Backend),
+        prompts.config(Direction::Backend)
+    );
+    assert!(
+        loaded_prompts
+            .system_prompt(Direction::Backend)
+            .contains("запас 30%")
     );
     assert!(loaded_prompts.is_custom(Direction::Backend));
     assert!(!loaded_prompts.is_custom(Direction::Frontend));

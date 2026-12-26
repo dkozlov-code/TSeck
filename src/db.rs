@@ -4,7 +4,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::document::ParsedDocument;
-use crate::llm::{PromptSettings, direction_system_prompt};
+use crate::llm::PromptSettings;
 use crate::model::{
     AnalysisReport, ConnectorSettings, Direction, DocumentInfo, DocumentRecord, LlmProvider,
     TeamMember,
@@ -227,44 +227,35 @@ impl Store {
 
     pub fn load_prompt_settings(&self) -> Result<PromptSettings, String> {
         let conn = self.connect()?;
-        let mut prompts = PromptSettings::default();
-        for direction in Direction::ALL {
-            let key = format!("prompt_{}", direction.key());
-            let value: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM settings WHERE key = ?1",
-                    params![key],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_error)?;
-            if let Some(value) = value
-                && !value.trim().is_empty()
-            {
-                prompts.set(direction, value);
-            }
-        }
-        Ok(prompts)
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'prompt_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        Ok(value
+            .and_then(|json| serde_json::from_str::<PromptSettings>(&json).ok())
+            .unwrap_or_default())
     }
 
     pub fn save_prompt_settings(&self, prompts: &PromptSettings) -> Result<(), String> {
         prompts.validate()?;
+        let json = serde_json::to_string(prompts)
+            .map_err(|error| format!("не удалось сохранить настройки промптов: {error}"))?;
         let mut conn = self.connect()?;
         let tx = conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('prompt_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )
+        .map_err(db_error)?;
         for direction in Direction::ALL {
-            let key = format!("prompt_{}", direction.key());
-            let value = prompts.get(direction);
-            if value.trim() == direction_system_prompt(direction).trim() {
-                tx.execute("DELETE FROM settings WHERE key = ?1", params![key])
-                    .map_err(db_error)?;
-            } else {
-                tx.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![key, value],
-                )
+            let legacy_key = format!("prompt_{}", direction.key());
+            tx.execute("DELETE FROM settings WHERE key = ?1", params![legacy_key])
                 .map_err(db_error)?;
-            }
         }
         tx.commit().map_err(db_error)
     }

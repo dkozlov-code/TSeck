@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::document::truncate_chars;
@@ -579,49 +580,100 @@ pub fn extract_json_object(raw: &str) -> Result<Value, String> {
     Ok(value)
 }
 
-/// Default system prompt for one work direction. It is returned to the user
-/// via Settings, where each direction's prompt can be customized and reset.
-pub fn direction_system_prompt(direction: Direction) -> String {
-    let role = match direction {
-        Direction::Frontend => "ведущий frontend-архитектор и оценщик IT-проектов",
-        Direction::Backend => "ведущий backend-архитектор и оценщик IT-проектов",
-        Direction::DevOps => "ведущий DevOps/SRE-инженер и оценщик инфраструктурных работ",
-        Direction::Qa => "ведущий QA-лид и специалист по тестированию и приёмке",
-        Direction::Analytics => "ведущий системный и бизнес-аналитик",
-    };
-    format!(
-        "Ты — {role}. Ты оцениваешь техническое задание (ТЗ) только по направлению «{title}» для конкретной команды из профиля.\n\
-         Оценивай реальные трудозатраты этой команды: смежные специалисты могут закрывать задачи друг друга (backend — инфраструктуру и DevOps, ML — обработку данных и ДЗЗ, аналитик и backend — приёмочные проверки). Если отдельной роли или технологии нет в профиле, но задача посильна смежному специалисту, включай её в часы направления с разумным запасом и НЕ считай несоответствием. Несоответствие указывай только для действительно редкой или критичной экспертизы, которую команда объективно не покрывает; сомневаешься — не указывай.\n\
-         Если в ТЗ не хватает деталей (объёмы, НФТ, точность, перечень форм, дизайн-система, матрица устройств и т.п.), делай разумные допущения и закладывай запас в часы затронутых работ (ориентировочно 10–20%), но НЕ превращай это в риск и не занижай из-за этого confidence. Учитывай только требования направления «{title}»; если требований направления нет — верни hours: 0.\n\
-         \n\
-         Верни СТРОГО один JSON-объект без Markdown и пояснений вокруг:\n\
-         {{\n\
-           \"hours\": число часов направления (>= 0),\n\
-           \"confidence\": уверенность 0..1,\n\
-           \"rationale\": краткое обоснование на русском (1–3 предложения),\n\
-           \"estimates\": [{{\"block_id\": целое число из входных блоков, \"hours\": число, \"confidence\": 0..1}}],\n\
-           \"mismatches\": [{{\"block_id\": целое число, \"missing\": [\"чего не хватает в профиле команды\"]}}],\n\
-           \"risks\": [{{\"block_ids\": [целые числа], \"title\": \"кратко\", \"detail\": \"что не так и почему это риск\", \"severity\": \"low|medium|high\"}}]\n\
-         }}\n\
-         \n\
-         Требования к ответу:\n\
-         - block_id бери только из переданных блоков;\n\
-         - estimates должны покрывать ключевые требования направления, сумма оценок может отличаться от hours;\n\
-         - confidence — реалистичная уверенность в оценке с учётом профиля команды; если требования понятны и команда покрывает стек, держи уверенность в диапазоне 0.75–0.9; снижай её только при реальной неопределённости объёма или нехватке критичной компетенции;\n\
-         - mismatches — только реальные пробелы профиля: смежный специалист может закрыть задачу (backend может взять DevOps-задачи, ML — обработку ДЗЗ, frontend — смежные UI-задачи и т.п.), такие задачи учитывай в часах направления с запасом и НЕ считай несоответствием; отмечай несоответствие только если нужна отдельная редкая экспертиза/роль или критичный стек, который команда объективно не покрывает;\n\
-         - risks — только явные угрозы, подтверждённые цитатой: противоречия между требованиями, нереалистичные или взаимоисключающие сроки, прямое отсутствие обязательных для сдачи условий приёмки/безопасности/метрик, либо блокирующая неопределённость, из-за которой нельзя оценить объём. Обычные пробелы в деталях (не указаны объёмы, точность, перечень форм, дизайн-система, матрица устройств, RPO/RTO и т.п.) риском НЕ считай — делай допущение и закладывай запас в часы. Не дублируй один и тот же риск разными формулировками; обычно 0–1 риск на направление, а при отсутствии явных угроз верни пустой список;\n\
-         - severity: high — только если проблема блокирует сдачу, делает ТЗ невыполнимым или прямо противоречит другим требованиям; medium — заметно влияет на сроки или объём, но решается в рабочем порядке; low — некритичное уточнение; сомневаешься между medium и high — выбирай medium; сомневаешься, указывать ли риск — не указывай;\n\
-         - не выдумывай цитаты и факты, которых нет во входных данных;\n\
-         - все строки на русском языке. Ответ должен быть валидным JSON.",
-        title = direction.title()
-    )
+/// Structured, safe settings for a direction system prompt. The JSON response
+/// contract and citation rules are never derived from these fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskMode {
+    Explicit,
+    Balanced,
+    Cautious,
 }
 
-/// User-editable system prompts for the five analysis directions. Empty values
-/// are normalized to defaults by the settings store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl RiskMode {
+    pub const ALL: [RiskMode; 3] = [RiskMode::Explicit, RiskMode::Balanced, RiskMode::Cautious];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            RiskMode::Explicit => "Только явные",
+            RiskMode::Balanced => "Сбалансированно",
+            RiskMode::Cautious => "Осторожно",
+        }
+    }
+
+    fn instruction(self) -> &'static str {
+        match self {
+            RiskMode::Explicit => {
+                "только явные угрозы, подтверждённые цитатой: противоречия между требованиями, нереалистичные или взаимоисключающие сроки, прямое отсутствие обязательных для сдачи условий приёмки/безопасности/метрик, либо блокирующая неопределённость, из-за которой нельзя оценить объём. Обычные пробелы в деталях (не указаны объёмы, точность, перечень форм, дизайн-система, матрица устройств, RPO/RTO и т.п.) риском НЕ считай — делай допущение и закладывай запас в часы. Не дублируй один и тот же риск; обычно 0–1 риск на направление, а при отсутствии явных угроз верни пустой список"
+            }
+            RiskMode::Balanced => {
+                "только существенные риски, подтверждённые цитатой: противоречия между требованиями, нереалистичные или взаимоисключающие сроки, критичные пробелы в приёмке/безопасности/метриках и заметные неопределённости, способные повлиять на сроки или объём. Мелкие уточнения и стандартные интеграции риском не считай. Не дублируй один и тот же риск; обычно 0–2 риска на направление"
+            }
+            RiskMode::Cautious => {
+                "риски, подтверждённые цитатой: противоречия между требованиями, нереалистичные сроки, пробелы в приёмке/безопасности/метриках и существенные неопределённости объёма или деталей. Не дублируй один и тот же риск; обычно 1–3 риска на направление. severity high ставь только для реально блокирующих сдачу проблем"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfidenceMode {
+    Conservative,
+    Balanced,
+    High,
+}
+
+impl ConfidenceMode {
+    pub const ALL: [ConfidenceMode; 3] = [
+        ConfidenceMode::Conservative,
+        ConfidenceMode::Balanced,
+        ConfidenceMode::High,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ConfidenceMode::Conservative => "55–75%",
+            ConfidenceMode::Balanced => "65–85%",
+            ConfidenceMode::High => "75–90%",
+        }
+    }
+
+    fn range(self) -> (f32, f32) {
+        match self {
+            ConfidenceMode::Conservative => (0.55, 0.75),
+            ConfidenceMode::Balanced => (0.65, 0.85),
+            ConfidenceMode::High => (0.75, 0.9),
+        }
+    }
+}
+
+/// User-tunable parameters for one work direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DirectionPromptConfig {
+    /// Reserve for unspecified details, in percent (0..=40, step 5).
+    pub buffer_percent: u8,
+    pub risk_mode: RiskMode,
+    pub confidence_mode: ConfidenceMode,
+}
+
+impl Default for DirectionPromptConfig {
+    fn default() -> Self {
+        Self {
+            buffer_percent: 15,
+            risk_mode: RiskMode::Explicit,
+            confidence_mode: ConfidenceMode::High,
+        }
+    }
+}
+
+/// User-tunable prompt parameters for all five analysis directions. The
+/// technical response format and citation invariants remain hard-coded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PromptSettings {
-    values: [String; 5],
+    values: [DirectionPromptConfig; 5],
 }
 
 impl PromptSettings {
@@ -635,20 +687,16 @@ impl PromptSettings {
         }
     }
 
-    pub fn get(&self, direction: Direction) -> &str {
-        &self.values[Self::index(direction)]
+    pub fn config(&self, direction: Direction) -> DirectionPromptConfig {
+        self.values[Self::index(direction)]
     }
 
-    pub fn get_mut(&mut self, direction: Direction) -> &mut String {
+    pub fn config_mut(&mut self, direction: Direction) -> &mut DirectionPromptConfig {
         &mut self.values[Self::index(direction)]
     }
 
-    pub fn set(&mut self, direction: Direction, value: String) {
-        self.values[Self::index(direction)] = value;
-    }
-
     pub fn reset(&mut self, direction: Direction) {
-        self.values[Self::index(direction)] = direction_system_prompt(direction);
+        self.values[Self::index(direction)] = DirectionPromptConfig::default();
     }
 
     pub fn reset_all(&mut self) {
@@ -656,7 +704,7 @@ impl PromptSettings {
     }
 
     pub fn is_custom(&self, direction: Direction) -> bool {
-        self.get(direction).trim() != direction_system_prompt(direction).trim()
+        self.config(direction) != DirectionPromptConfig::default()
     }
 
     pub fn any_custom(&self) -> bool {
@@ -667,23 +715,93 @@ impl PromptSettings {
 
     pub fn validate(&self) -> Result<(), String> {
         for direction in Direction::ALL {
-            if self.get(direction).trim().is_empty() {
+            let config = self.config(direction);
+            if config.buffer_percent > 40 || !config.buffer_percent.is_multiple_of(5) {
                 return Err(format!(
-                    "Промпт направления «{}» не может быть пустым",
+                    "Запас для направления «{}» должен быть от 0 до 40% с шагом 5%",
                     direction.title()
                 ));
             }
         }
         Ok(())
     }
+
+    /// Human-readable methodology preview without the locked response format.
+    pub fn rules_prompt(&self, direction: Direction) -> String {
+        build_rules_prompt(direction, self.config(direction))
+    }
+
+    /// Full system prompt sent to the model: editable methodology parameters
+    /// followed by the locked technical response contract.
+    pub fn system_prompt(&self, direction: Direction) -> String {
+        build_direction_prompt(direction, self.config(direction))
+    }
 }
 
-impl Default for PromptSettings {
-    fn default() -> Self {
-        Self {
-            values: Direction::ALL.map(direction_system_prompt),
-        }
+fn direction_role(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Frontend => "ведущий frontend-архитектор и оценщик IT-проектов",
+        Direction::Backend => "ведущий backend-архитектор и оценщик IT-проектов",
+        Direction::DevOps => "ведущий DevOps/SRE-инженер и оценщик инфраструктурных работ",
+        Direction::Qa => "ведущий QA-лид и специалист по тестированию и приёмке",
+        Direction::Analytics => "ведущий системный и бизнес-аналитик",
     }
+}
+
+fn build_rules_prompt(direction: Direction, config: DirectionPromptConfig) -> String {
+    let (confidence_min, confidence_max) = config.confidence_mode.range();
+    let buffer_clause = if config.buffer_percent == 0 {
+        "не добавляй отдельный запас сверх базовой оценки".to_string()
+    } else {
+        format!(
+            "закладывай запас {}% в часы затронутых работ",
+            config.buffer_percent
+        )
+    };
+    format!(
+        "Правила оценки:\n\
+         - Оценивай реальные трудозатраты конкретной команды из профиля. Смежные специалисты могут закрывать задачи друг друга (backend — инфраструктуру и DevOps, ML — обработку данных и ДЗЗ, аналитик и backend — приёмочные проверки). Если отдельной роли или технологии нет в профиле, но задача посильна смежному специалисту, включай её в часы направления и НЕ считай несоответствием. Несоответствие указывай только для действительно редкой или критичной экспертизы, которую команда объективно не покрывает; сомневаешься — не указывай.\n\
+         - Оценивай только требования направления «{title}»; если требований направления нет — верни hours: 0.\n\
+         - Если в ТЗ не хватает деталей (объёмы, НФТ, точность, перечень форм, дизайн-система, матрица устройств и т.п.), делай разумные допущения и {buffer_clause}, но НЕ превращай это в риск и не занижай из-за этого confidence.\n\
+         - confidence: держи уверенность в диапазоне {confidence_min:.2}–{confidence_max:.2}; снижай её только при реальной неопределённости объёма или нехватке критичной компетенции.\n\
+         - estimates должны покрывать ключевые требования направления; сумма оценок может отличаться от hours.\n\
+         - risks: {risk_instruction}.\n\
+         - severity: high — только если проблема блокирует сдачу, делает ТЗ невыполнимым или прямо противоречит другим требованиям; medium — заметно влияет на сроки или объём, но решается в рабочем порядке; low — некритичное уточнение; сомневаешься между medium и high — выбирай medium; сомневаешься, указывать ли риск — не указывай.\n\
+         - rationale — краткое обоснование на русском (1–3 предложения); при необходимости укажи принятые допущения и запас.",
+        title = direction.title(),
+        risk_instruction = config.risk_mode.instruction()
+    )
+}
+
+fn build_direction_prompt(direction: Direction, config: DirectionPromptConfig) -> String {
+    let role = direction_role(direction);
+    let rules = build_rules_prompt(direction, config);
+    format!(
+        "Ты — {role}. Ты оцениваешь техническое задание (ТЗ) только по направлению «{title}» для конкретной команды из профиля.\n\
+         \n\
+         {rules}\n\
+         \n\
+         Требования к формату ответа (не изменяются):\n\
+         Верни СТРОГО один JSON-объект без Markdown и пояснений вокруг:\n\
+         {{\n\
+           \"hours\": число часов направления (>= 0),\n\
+           \"confidence\": уверенность 0..1,\n\
+           \"rationale\": краткое обоснование на русском (1–3 предложения),\n\
+           \"estimates\": [{{\"block_id\": целое число из входных блоков, \"hours\": число, \"confidence\": 0..1}}],\n\
+           \"mismatches\": [{{\"block_id\": целое число, \"missing\": [\"чего не хватает в профиле команды\"]}}],\n\
+           \"risks\": [{{\"block_ids\": [целые числа], \"title\": \"кратко\", \"detail\": \"что не так и почему это риск\", \"severity\": \"low|medium|high\"}}]\n\
+         }}\n\
+         - block_id бери только из переданных блоков;\n\
+         - не выдумывай цитаты, block_id и факты, которых нет во входных данных;\n\
+         - все строки на русском языке;\n\
+         - ответ должен быть валидным JSON-объектом только с указанными полями.",
+        title = direction.title()
+    )
+}
+
+/// Default system prompt for one work direction.
+pub fn direction_system_prompt(direction: Direction) -> String {
+    build_direction_prompt(direction, DirectionPromptConfig::default())
 }
 
 #[cfg(test)]
@@ -695,22 +813,45 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn prompt_settings_defaults_are_customizable_and_resettable() {
+    fn prompt_settings_keep_locked_format_and_apply_safe_parameters() {
         let mut prompts = PromptSettings::default();
         for direction in Direction::ALL {
-            let text = prompts.get(direction);
-            assert!(text.contains(direction.title()));
-            assert!(text.contains("НЕ считай несоответствием"));
+            let config = prompts.config(direction);
+            assert_eq!(config.buffer_percent, 15);
+            assert_eq!(config.risk_mode, RiskMode::Explicit);
+            assert_eq!(config.confidence_mode, ConfidenceMode::High);
+            let prompt = prompts.system_prompt(direction);
+            assert!(prompt.contains(direction.title()));
+            assert!(prompt.contains("запас 15%"));
+            assert!(prompt.contains("0.75–0.90"));
+            assert!(prompt.contains("Требования к формату ответа (не изменяются)"));
+            assert!(prompt.contains("\"hours\": число часов направления"));
+            assert!(prompt.contains("block_id бери только из переданных блоков"));
+            assert!(
+                !prompts
+                    .rules_prompt(direction)
+                    .contains("Требования к формату")
+            );
             assert!(!prompts.is_custom(direction));
         }
         assert!(!prompts.any_custom());
-        prompts.set(Direction::Backend, "Мой промпт".to_string());
+
+        let config = prompts.config_mut(Direction::Backend);
+        config.buffer_percent = 30;
+        config.risk_mode = RiskMode::Balanced;
+        config.confidence_mode = ConfidenceMode::Conservative;
         assert!(prompts.is_custom(Direction::Backend));
         assert!(prompts.any_custom());
         assert!(prompts.validate().is_ok());
+        let custom_prompt = prompts.system_prompt(Direction::Backend);
+        assert!(custom_prompt.contains("запас 30%"));
+        assert!(custom_prompt.contains("0.55–0.75"));
+        assert!(custom_prompt.contains("0–2 риска"));
+        assert!(custom_prompt.contains("Требования к формату ответа (не изменяются)"));
+
         prompts.reset(Direction::Backend);
         assert!(!prompts.any_custom());
-        prompts.set(Direction::Qa, "   ".to_string());
+        prompts.config_mut(Direction::Qa).buffer_percent = 37;
         assert!(prompts.validate().is_err());
         prompts.reset_all();
         assert!(!prompts.any_custom());

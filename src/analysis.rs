@@ -182,7 +182,7 @@ fn analyze_connector_with_progress(
         let user_prompt =
             build_direction_user_prompt(document, direction, members, &candidates, &relevant);
         let raw = connector
-            .complete(prompts.get(direction), &user_prompt)
+            .complete(&prompts.system_prompt(direction), &user_prompt)
             .map_err(|error| format!("Направление «{}»: {error}", direction.title()))?;
         let answer = parse_direction_answer(&raw).map_err(|error| {
             format!(
@@ -759,7 +759,7 @@ mod tests {
             }
         }
         let mut prompts = PromptSettings::default();
-        prompts.set(Direction::Backend, "МОЙ ПРОМПТ BACKEND".to_string());
+        prompts.config_mut(Direction::Backend).buffer_percent = 35;
         let capture = Capture {
             systems: Mutex::new(Vec::new()),
         };
@@ -774,7 +774,9 @@ mod tests {
         .expect("analysis");
         assert!(report.used_llm);
         let systems = capture.systems.lock().unwrap();
-        assert!(systems.iter().any(|system| system == "МОЙ ПРОМПТ BACKEND"));
+        assert!(systems.iter().any(|system| {
+            system == &prompts.system_prompt(Direction::Backend) && system.contains("запас 35%")
+        }));
         assert!(systems.iter().any(|system| {
             Direction::ALL
                 .into_iter()
