@@ -170,7 +170,7 @@ python3 -m http.server 8765 --directory site
 # открыть http://127.0.0.1:8765/
 ```
 
-Деплой выполняет workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml) при push в `main` (или вручную через `workflow_dispatch`). В настройках репозитория **Settings → Pages → Build and deployment** укажите источник **GitHub Actions**; после деплоя сайт будет доступен по адресу `https://<owner>.github.io/TSeck/`. Кнопки скачивания ведут на релизы из `release.yml`; пока последний релиз не опубликован или GitHub API недоступен, сайт использует прямую ссылку на стабильную версию `v1.0.0`.
+Деплой выполняет workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml) при push в `main` с изменениями в `site/` (или вручную через `workflow_dispatch`). Release workflow при этом запускается только при изменениях кода, сборки и тестов — правки сайта и документации не создают новый релиз. В настройках репозитория **Settings → Pages → Build and deployment** укажите источник **GitHub Actions**; после деплоя сайт будет доступен по адресу `https://<owner>.github.io/TSeck/`. Кнопки скачивания ведут на релизы из `release.yml`; пока последний релиз не опубликован или GitHub API недоступен, сайт использует прямую ссылку на стабильную версию `v1.0.0`.
 
 ## CI и релизы
 
