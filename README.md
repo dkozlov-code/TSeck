@@ -55,7 +55,7 @@ make clean                   # удалить dist/
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
 | `PLATFORM` | архитектура хоста (`linux/amd64` или `linux/arm64`) | платформа Linux-контейнера и артефакта |
-| `VERSION` | `git describe` или `0.0.1` | версия, вшитая в бинарник (`tseck --version`) |
+| `VERSION` | `git describe` или версия из `Cargo.toml` (`1.0.0`) | версия, вшитая в бинарник (`tseck --version`) |
 | `RUST_VERSION` | `1.100.1` | версия Rust в Docker-образе |
 | `ARGS` | — | аргументы для `make run`, например `--version` |
 
@@ -159,6 +159,19 @@ make clean                   # удалить dist/
 - пользовательский текст экранируется перед подстановкой в Typst-разметку;
 - перед сохранением показывается встроенный предпросмотр: страницы рендерятся в SVG, их можно пролистать, видно количество страниц; только после нажатия «Сохранить PDF…» открывается нативный диалог выбора пути (по умолчанию `~/Downloads/tseck-report-<имя>.pdf`).
 
+## Сайт (GitHub Pages)
+
+Информационный сайт приложения лежит в каталоге [`site/`](site/) — это статический сайт без сборщика: `index.html`, `styles.css`, `app.js`, шрифты/иконки и скриншоты. Он описывает задачу, возможности и интерфейс TSeck, а кнопка скачивания запрашивает последний стабильный релиз через GitHub Releases API и выбирает файл под выбранную платформу (macOS Apple Silicon, Windows x86_64, Linux amd64/arm64 `.deb`).
+
+Локальный предпросмотр:
+
+```bash
+python3 -m http.server 8765 --directory site
+# открыть http://127.0.0.1:8765/
+```
+
+Деплой выполняет workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml) при push в `main` (или вручную через `workflow_dispatch`). В настройках репозитория **Settings → Pages → Build and deployment** укажите источник **GitHub Actions**; после деплоя сайт будет доступен по адресу `https://<owner>.github.io/TSeck/`. Кнопки скачивания ведут на релизы из `release.yml`; пока последний релиз не опубликован или GitHub API недоступен, сайт использует прямую ссылку на стабильную версию `v1.0.0`.
+
 ## CI и релизы
 
 Workflows: [`ci.yml`](.github/workflows/ci.yml) (ветки и PR) и [`release.yml`](.github/workflows/release.yml) (только `main`).
@@ -196,9 +209,9 @@ Workflows: [`ci.yml`](.github/workflows/ci.yml) (ветки и PR) и [`release.
 
 Стандартный SemVer с префиксом `v`:
 
-- первый релиз — `v0.0.1` (без тегов `next-version.sh` возвращает `0.0.1`);
+- первый релиз — `v1.0.0` (без тегов `next-version.sh` берёт версию из `Cargo.toml` — `1.0.0`);
 - следующие релизы по умолчанию увеличивают patch (`v0.0.2`, …); `workflow_dispatch` в `main` позволяет выбрать `minor`/`major`;
-- версия передаётся в сборку через `TSCEK_VERSION` и печатается `tseck --version`; `Cargo.toml` хранит базовую `0.0.1` и не переписывается ботом.
+- версия передаётся в сборку через `TSCEK_VERSION` и печатается `tseck --version`; `Cargo.toml` хранит базовую `1.0.0` и не переписывается ботом.
 
 ### Почему macOS/Windows собираются не в Docker
 

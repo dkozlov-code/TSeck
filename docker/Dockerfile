@@ -9,7 +9,7 @@
 #   runtime  minimal Linux image used by `make run`
 
 ARG RUST_VERSION=1.100.1
-ARG VERSION=0.0.1
+ARG VERSION=1.0.0
 
 # ---------------------------------------------------------------------------
 # Base: pinned Rust toolchain + native dependencies required by GPUI on Linux.

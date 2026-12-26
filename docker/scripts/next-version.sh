@@ -4,7 +4,7 @@
 #   next-version.sh [patch|minor|major]   (default: patch, or $BUMP)
 #
 # Rules:
-#   * no v* tags yet        -> 0.0.1 (first release is always v0.0.1)
+#   * no v* tags yet        -> Cargo.toml version (first release is v1.0.0)
 #   * HEAD already tagged   -> reuse that tag (idempotent workflow re-runs)
 #   * otherwise             -> bump the latest v* tag, default patch
 set -euo pipefail
@@ -19,7 +19,8 @@ fi
 
 latest="$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n 1)"
 if [[ -z "$latest" ]]; then
-    printf '0.0.1\n'
+    base="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+    printf '%s\n' "${base:-1.0.0}"
     exit 0
 fi
 

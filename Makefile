@@ -2,7 +2,7 @@ SHELL := bash
 .DEFAULT_GOAL := help
 
 # All real work lives in docker/scripts; this file is only the front door.
-#   VERSION=0.0.2   override the version baked into the binary
+#   VERSION=1.0.1   override the version baked into the binary
 #   PLATFORM=...    linux/amd64 (default on x86_64) or linux/arm64
 #   RUST_VERSION=... override the Rust toolchain in the container
 export VERSION
@@ -13,7 +13,7 @@ export RUST_VERSION
 
 help: ## Показать доступные команды
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  \033[1m%-8s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-	@printf '\nПримеры: make run ARGS="--version" | make build PLATFORM=linux/arm64 VERSION=0.0.2\n'
+	@printf '\nПримеры: make run ARGS="--version" | make build PLATFORM=linux/arm64 VERSION=1.0.1\n'
 
 test: ## Форматирование, clippy и тесты в Docker
 	@./docker/scripts/test.sh

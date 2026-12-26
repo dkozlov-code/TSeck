@@ -49,7 +49,7 @@ cargo_version() {
 # Version baked into the binary. Priority:
 #   1. explicit VERSION (release workflow passes the tag without "v")
 #   2. `git describe` for local builds after the first tag
-#   3. Cargo.toml (0.0.1 before the first tag)
+#   3. Cargo.toml (1.0.0 before the first tag)
 default_version() {
     if [[ -n "${VERSION:-}" ]]; then
         printf '%s\n' "$VERSION"
