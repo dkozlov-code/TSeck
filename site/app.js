@@ -220,6 +220,8 @@
     .then((release) => {
       if (!release || !release.tag_name) throw new Error("Bad release payload");
       latestRelease = release;
+      const brandVersion = $("brand-version");
+      if (brandVersion) brandVersion.textContent = release.tag_name;
       renderDownload();
     })
     .catch(() => {

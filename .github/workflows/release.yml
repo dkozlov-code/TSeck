@@ -6,6 +6,16 @@ on:
   push:
     branches:
       - main
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "rust-toolchain.toml"
+      - "Makefile"
+      - "docker/**"
   workflow_dispatch:
     inputs:
       bump:
