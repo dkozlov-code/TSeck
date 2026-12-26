@@ -2258,7 +2258,11 @@ impl TseckApp {
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(hover_bg)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.selected_direction = Some(direction);
+                    this.selected_direction = if this.selected_direction == Some(direction) {
+                        None
+                    } else {
+                        Some(direction)
+                    };
                     cx.notify();
                 }))
                 .child(
@@ -2611,6 +2615,15 @@ impl TseckApp {
                             .child(report.risks.len().to_string()),
                     ),
             );
+        risks_card = risks_card.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(t.text_muted))
+                .child("Риски — это предположения и пункты для уточнения, а не вывод о невыполнимости ТЗ; они умеренно влияют на вероятность."),
+        );
         if report.risks.is_empty() {
             risks_card = risks_card.child(
                 div()
@@ -2655,6 +2668,15 @@ impl TseckApp {
                             .child(report.mismatches.len().to_string()),
                     ),
             );
+        mismatches_card = mismatches_card.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(t.text_muted))
+                .child("Несоответствие — повод уточнить объём или усилить команду; это не блокирует выполнение работ."),
+        );
         if report.mismatches.is_empty() {
             mismatches_card = mismatches_card.child(
                 div()

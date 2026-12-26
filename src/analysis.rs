@@ -1296,6 +1296,21 @@ mod tests {
     }
 
     #[test]
+    fn scope_groups_only_include_selected_sections() {
+        let (document, existing_id, new_id) = modernization_document();
+        let sections = top_level_sections(&document);
+        assert_eq!(sections.len(), 2);
+        let selected = vec![sections[1].key.clone()];
+        let groups = build_scope_groups(&document, &selected);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].block_ids, vec![new_id]);
+        assert!(!groups[0].block_ids.contains(&existing_id));
+        let prompt = build_scope_classifier_user_prompt(&document, &groups);
+        assert!(prompt.contains("Модернизация"));
+        assert!(!prompt.contains("уже поддерживает"));
+    }
+
+    #[test]
     fn scope_classification_excludes_existing_system_blocks() {
         let (document, existing_id, new_id) = modernization_document();
         let connector = ScopeMock { reject_block: None };

@@ -213,6 +213,7 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     }
 
     section_title(&mut out, "Риски и противоречия");
+    out.push_str("#text(size: 7.5pt, fill: muted)[Риски — это предположения и пункты для уточнения, а не вывод о невыполнимости ТЗ.]\n#v(3pt)\n");
     if report.risks.is_empty() {
         out.push_str("#text(fill: muted)[Явных рисков и противоречий не найдено.]\n");
     } else {
@@ -234,6 +235,7 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     }
 
     section_title(&mut out, "Несоответствия профилю команды");
+    out.push_str("#text(size: 7.5pt, fill: muted)[Несоответствие — повод уточнить объём или усилить команду, а не блокировка выполнения.]\n#v(3pt)\n");
     if report.mismatches.is_empty() {
         out.push_str("#text(fill: muted)[Профиль команды покрывает найденные требования.]\n");
     } else {
