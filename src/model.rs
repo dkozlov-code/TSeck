@@ -492,6 +492,59 @@ pub struct MismatchItem {
 }
 
 /// Final aggregated audit report.
+/// Token and cost statistics reported by a CLI connector for one LLM call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageStats {
+    pub requests: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    /// Whether token/cost numbers were actually provided by the CLI.
+    #[serde(default)]
+    pub available: bool,
+}
+
+impl UsageStats {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            + self.output_tokens
+            + self.reasoning_tokens
+            + self.cache_read_tokens
+            + self.cache_write_tokens
+    }
+
+    pub fn add(&mut self, other: &UsageStats) {
+        self.requests += other.requests;
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
+        self.cost_usd += other.cost_usd;
+        self.available |= other.available;
+    }
+}
+
+/// Usage for one named stage of the analysis (scope, direction, verification).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageStage {
+    pub title: String,
+    #[serde(flatten)]
+    pub stats: UsageStats,
+}
+
+/// Aggregate request/token/cost usage of one complete analysis run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnalysisUsage {
+    #[serde(flatten)]
+    pub total: UsageStats,
+    #[serde(default)]
+    pub stages: Vec<UsageStage>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalysisReport {
     pub document_id: i64,
@@ -511,4 +564,12 @@ pub struct AnalysisReport {
     pub mismatches: Vec<MismatchItem>,
     pub risks: Vec<RiskItem>,
     pub warnings: Vec<String>,
+    /// Titles of the user-selected top-level document sections.
+    #[serde(default)]
+    pub scope_sections: Vec<String>,
+    /// Block ids classified as executor work (new work or obligations).
+    #[serde(default)]
+    pub scope_blocks: Vec<usize>,
+    #[serde(default)]
+    pub usage: AnalysisUsage,
 }

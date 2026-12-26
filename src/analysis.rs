@@ -1,20 +1,33 @@
 //! LLM-driven analysis of a technical specification.
 //!
-//! The model evaluates every work direction separately and returns strict JSON
-//! with hours, confidence, rationale, feature estimates, mismatches and risks.
-//! The pipeline never substitutes heuristic hour estimates: if the configured
-//! model fails or returns an invalid answer, the analysis fails with an error.
+//! The pipeline first classifies document groups into existing-system context,
+//! new executor work, obligations and ignore. Only blocks classified as
+//! executor work are searched (BM25) and passed to the direction estimators.
+//! A final verification pass rejects features that still describe the
+//! existing system. Any model or validation error fails the analysis; no
+//! heuristic hour estimates are substituted.
+
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::db::now_iso;
-use crate::document::{Requirement, extract_requirements, make_citation, truncate_chars};
-use crate::llm::{LlmConnector, build_connector, direction_system_prompt, extract_json_object};
-use crate::model::{
-    AnalysisReport, Citation, ConnectorSettings, Direction, DirectionEstimate, DocumentRecord,
-    MismatchItem, RequirementEstimate, RiskItem, RiskSeverity, TeamMember,
+use crate::document::{
+    Requirement, extract_requirements, make_citation, top_level_sections, truncate_chars,
 };
+use crate::llm::{
+    LlmConnector, LlmResponse, build_connector, direction_system_prompt, extract_json_object,
+    scope_classifier_system_prompt, scope_verifier_system_prompt,
+};
+use crate::model::{
+    AnalysisReport, AnalysisUsage, Block, BlockKind, Citation, ConnectorSettings, Direction,
+    DirectionEstimate, DocumentRecord, MismatchItem, RequirementEstimate, RiskItem, RiskSeverity,
+    TeamMember, UsageStage, UsageStats,
+};
+use crate::rag::RagIndex;
+
+const MAX_DIRECTION_REQUIREMENTS: usize = 30;
 
 /// Progress report emitted while an analysis is running.
 #[derive(Clone, Debug)]
@@ -27,8 +40,7 @@ pub struct AnalysisProgress {
     pub steps: Vec<String>,
 }
 
-/// Run the configured LLM analysis. Any connector or model error is returned
-/// to the caller; no offline/heuristic report is produced as a fallback.
+/// Run the configured LLM analysis over all top-level document sections.
 pub fn analyze(
     document: &DocumentRecord,
     members: &[TeamMember],
@@ -44,9 +56,36 @@ pub fn analyze_with_progress(
     settings: &ConnectorSettings,
     progress: impl Fn(AnalysisProgress) + Send,
 ) -> Result<AnalysisReport, String> {
+    let selected_sections: Vec<String> = top_level_sections(document)
+        .into_iter()
+        .map(|section| section.key)
+        .collect();
+    analyze_with_scope(document, members, settings, &selected_sections, progress)
+}
+
+/// Run the configured LLM analysis on the user-selected top-level sections.
+/// Scope classification, direction search and verification are all still
+/// performed inside those sections to exclude existing-system descriptions.
+pub fn analyze_with_scope(
+    document: &DocumentRecord,
+    members: &[TeamMember],
+    settings: &ConnectorSettings,
+    selected_sections: &[String],
+    progress: impl Fn(AnalysisProgress) + Send,
+) -> Result<AnalysisReport, String> {
+    if selected_sections.is_empty() {
+        return Err("Отметьте хотя бы один раздел ТЗ для анализа".to_string());
+    }
     let connector = build_connector(settings)?;
     let model = settings.active_model();
-    analyze_connector_with_progress(document, members, connector.as_ref(), &model, &progress)
+    analyze_connector_with_progress(
+        document,
+        members,
+        connector.as_ref(),
+        &model,
+        selected_sections,
+        &progress,
+    )
 }
 
 /// Analysis with an explicitly supplied connector (used by tests and callers
@@ -56,7 +95,220 @@ pub fn analyze_with_connector(
     members: &[TeamMember],
     connector: &dyn LlmConnector,
 ) -> Result<AnalysisReport, String> {
-    analyze_connector_with_progress(document, members, connector, connector.name(), &|_| {})
+    let selected_sections: Vec<String> = top_level_sections(document)
+        .into_iter()
+        .map(|section| section.key)
+        .collect();
+    analyze_connector_with_progress(
+        document,
+        members,
+        connector,
+        connector.name(),
+        &selected_sections,
+        &|_| {},
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeCategory {
+    Context,
+    NewWork,
+    Obligation,
+    Ignore,
+}
+
+impl ScopeCategory {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "context" | "контекст" | "existing" | "существующее" => {
+                Some(Self::Context)
+            }
+            "new_work" | "new" | "work" | "работы" | "модернизация" => {
+                Some(Self::NewWork)
+            }
+            "obligation" | "обязанность" | "обязанности" => {
+                Some(Self::Obligation)
+            }
+            "ignore" | "игнорировать" | "служебное" => Some(Self::Ignore),
+            _ => None,
+        }
+    }
+
+    fn included(self) -> bool {
+        matches!(self, Self::NewWork | Self::Obligation)
+    }
+}
+
+#[derive(Clone)]
+struct ScopeGroup {
+    id: usize,
+    title: String,
+    line_start: usize,
+    line_end: usize,
+    block_ids: Vec<usize>,
+    samples: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ScopeAnswer {
+    #[serde(default)]
+    groups: Vec<ScopeDecision>,
+}
+
+#[derive(Deserialize)]
+struct ScopeDecision {
+    id: usize,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Deserialize, Default)]
+struct VerifyAnswer {
+    #[serde(default)]
+    rejected: Vec<VerifyReject>,
+}
+
+#[derive(Deserialize)]
+struct VerifyReject {
+    block_id: usize,
+    #[serde(default)]
+    reason: String,
+}
+
+fn build_scope_groups(document: &DocumentRecord, selected_sections: &[String]) -> Vec<ScopeGroup> {
+    let selected: HashSet<&str> = selected_sections.iter().map(String::as_str).collect();
+    let mut groups: Vec<ScopeGroup> = Vec::new();
+    for block in &document.blocks {
+        if block.kind == BlockKind::Heading {
+            continue;
+        }
+        let top = block
+            .heading_path
+            .first()
+            .map(String::as_str)
+            .unwrap_or("__preamble__");
+        if !selected.contains(top) {
+            continue;
+        }
+        let title = if block.heading_path.is_empty() {
+            "Вступление и сокращения".to_string()
+        } else {
+            block.heading_path.join(" / ")
+        };
+        if let Some(group) = groups.last_mut()
+            && group.title == title
+        {
+            group.line_start = group.line_start.min(block.line_start);
+            group.line_end = group.line_end.max(block.line_end);
+            group.block_ids.push(block.id);
+            if group.samples.len() < 2 {
+                group.samples.push(truncate_chars(block.text.trim(), 240));
+            }
+            continue;
+        }
+        groups.push(ScopeGroup {
+            id: groups.len(),
+            title,
+            line_start: block.line_start,
+            line_end: block.line_end,
+            block_ids: vec![block.id],
+            samples: vec![truncate_chars(block.text.trim(), 240)],
+        });
+    }
+    groups
+}
+
+fn fallback_category(title: &str) -> ScopeCategory {
+    let lower = title.to_lowercase();
+    if lower.contains("модернизац")
+        || lower.contains("доработ")
+        || lower.contains("развит")
+        || lower.contains("внедрен")
+        || lower.contains("состав работ")
+    {
+        ScopeCategory::NewWork
+    } else if lower.contains("документирован")
+        || lower.contains("передач")
+        || lower.contains("приемк")
+        || lower.contains("приёмк")
+        || lower.contains("гарант")
+        || lower.contains("интеллектуальн")
+        || lower.contains("дополнительн")
+    {
+        ScopeCategory::Obligation
+    } else if lower.contains("сокращен") || lower.contains("титул") {
+        ScopeCategory::Ignore
+    } else {
+        ScopeCategory::Context
+    }
+}
+
+fn build_scope_classifier_user_prompt(document: &DocumentRecord, groups: &[ScopeGroup]) -> String {
+    let mut out = format!(
+        "Документ: {}\nКлассифицируй все группы блоков (всего {}).\n\n",
+        document.name,
+        groups.len()
+    );
+    for group in groups {
+        out.push_str(&format!(
+            "[id={} | {} | строки {}–{} | блоков {}]\nПримеры содержимого: {}\n\n",
+            group.id,
+            group.title,
+            group.line_start,
+            group.line_end,
+            group.block_ids.len(),
+            group.samples.join(" / ")
+        ));
+    }
+    out.push_str("Верни JSON с решением для каждого id из списка.");
+    out
+}
+
+fn build_verifier_user_prompt(
+    document: &DocumentRecord,
+    groups: &[ScopeGroup],
+    categories: &[ScopeCategory],
+    requirements: &[RequirementEstimate],
+) -> String {
+    let mut out = format!(
+        "Документ: {}\n\nНовый объём (работы исполнителя):\n",
+        document.name
+    );
+    for (group, category) in groups.iter().zip(categories.iter()) {
+        if category.included() {
+            out.push_str(&format!("- {}\n", truncate_chars(&group.title, 180)));
+        }
+    }
+    out.push_str("\nФичи для проверки:\n");
+    for feature in requirements {
+        out.push_str(&format!(
+            "[block_id={} | {} | {:.1} ч] {}\n",
+            feature.block_id,
+            feature.direction.title(),
+            feature.hours,
+            truncate_chars(&feature.text, 260)
+        ));
+    }
+    out.push_str("\nВерни JSON со списком отклонённых фич.");
+    out
+}
+
+fn record_llm_usage(usage: &mut AnalysisUsage, title: &str, response: &LlmResponse) {
+    let mut stats = response.usage.clone().unwrap_or(UsageStats {
+        requests: 1,
+        ..UsageStats::default()
+    });
+    if stats.requests == 0 {
+        stats.requests = 1;
+    }
+    stats.available = response.usage.is_some();
+    usage.total.add(&stats);
+    usage.stages.push(UsageStage {
+        title: title.to_string(),
+        stats,
+    });
 }
 
 fn analyze_connector_with_progress(
@@ -64,16 +316,94 @@ fn analyze_connector_with_progress(
     members: &[TeamMember],
     connector: &dyn LlmConnector,
     model_label: &str,
+    selected_sections: &[String],
     progress: &dyn Fn(AnalysisProgress),
 ) -> Result<AnalysisReport, String> {
-    let candidates = extract_requirements(document);
-    if candidates.is_empty() {
-        return Err("В документе не найдено требований для анализа".to_string());
+    let groups = build_scope_groups(document, selected_sections);
+    if groups.is_empty() {
+        return Err("В выбранных разделах не найден текст для анализа".to_string());
     }
 
-    // Keyword-based direction routing only decides which candidate block list
-    // is sent to each direction prompt. All hours, confidence values, feature
-    // estimates, risks and mismatches come from the model response.
+    progress(AnalysisProgress {
+        current: 1,
+        total: 4,
+        title: "Определение нового объёма".to_string(),
+        detail: "Классифицирую разделы: существующая система или работы исполнителя".to_string(),
+        steps: vec![
+            "Определение нового объёма".to_string(),
+            "Оценка направлений".to_string(),
+            "Проверка результата".to_string(),
+            "Сборка отчёта".to_string(),
+        ],
+    });
+
+    let mut usage = AnalysisUsage::default();
+    let scope_user_prompt = build_scope_classifier_user_prompt(document, &groups);
+    let scope_response = connector
+        .complete_with_usage(scope_classifier_system_prompt(), &scope_user_prompt)
+        .map_err(|error| format!("Определение нового объёма: {error}"))?;
+    record_llm_usage(&mut usage, "Определение нового объёма", &scope_response);
+    let raw_scope = scope_response.text;
+    let scope_answer: ScopeAnswer = extract_json_object(&raw_scope)
+        .and_then(|value| {
+            serde_json::from_value(value).map_err(|error| format!("схема ответа: {error}"))
+        })
+        .map_err(|error| format!("Определение нового объёма: некорректный ответ: {error}"))?;
+
+    let mut decisions: HashMap<usize, ScopeCategory> = HashMap::new();
+    for item in scope_answer.groups {
+        if let Some(category) = ScopeCategory::parse(&item.category) {
+            decisions.insert(item.id, category);
+        }
+        let _ = item.reason;
+    }
+    let mut categories: Vec<ScopeCategory> = Vec::with_capacity(groups.len());
+    let mut included_ids: HashSet<usize> = HashSet::new();
+    for group in &groups {
+        let category = decisions
+            .get(&group.id)
+            .copied()
+            .unwrap_or_else(|| fallback_category(&group.title));
+        categories.push(category);
+        if category.included() {
+            included_ids.extend(group.block_ids.iter().copied());
+        }
+    }
+    if included_ids.is_empty() {
+        return Err(
+            "В выбранных разделах не найдено работ исполнителя: уточните выбор разделов"
+                .to_string(),
+        );
+    }
+
+    let scope_blocks: Vec<Block> = document
+        .blocks
+        .iter()
+        .filter(|block| block.kind != BlockKind::Heading && included_ids.contains(&block.id))
+        .cloned()
+        .collect();
+    let scope_block_ids: Vec<usize> = scope_blocks.iter().map(|block| block.id).collect();
+    let scope_document = DocumentRecord {
+        id: document.id,
+        name: document.name.clone(),
+        source_path: document.source_path.clone(),
+        format: document.format.clone(),
+        markdown: document.markdown.clone(),
+        blocks: scope_blocks.clone(),
+        created_at: document.created_at.clone(),
+    };
+    let candidates = extract_requirements(&scope_document);
+    if candidates.is_empty() {
+        return Err("В выбранных разделах не найдено требований для оценки".to_string());
+    }
+
+    let scope_sections: Vec<String> = top_level_sections(document)
+        .into_iter()
+        .filter(|section| selected_sections.iter().any(|key| key == &section.key))
+        .map(|section| section.title)
+        .collect();
+
+    let scope_index = RagIndex::build_from_blocks(&scope_blocks);
     let candidate_directions: Vec<Direction> = candidates
         .iter()
         .map(|requirement| {
@@ -85,37 +415,64 @@ fn analyze_connector_with_progress(
             detect_direction(&combined).0
         })
         .collect();
-
     let plan: Vec<(Direction, Vec<usize>)> = Direction::ALL
         .into_iter()
         .map(|direction| {
-            let relevant: Vec<usize> = candidates
+            let query = format!(
+                "модернизация доработка внедрение {} {}",
+                direction.title(),
+                direction.requirement_keywords().join(" ")
+            );
+            let hits = scope_index.retrieve(&query, 240);
+            let mut rank_by_block: HashMap<usize, usize> = HashMap::new();
+            for (rank, (_, chunk)) in hits.iter().enumerate() {
+                rank_by_block.entry(chunk.block_id).or_insert(rank);
+            }
+            let mut ranked: Vec<(usize, usize)> = candidates
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| candidate_directions[*index] == direction)
-                .map(|(index, _)| index)
+                .map(|(index, requirement)| {
+                    (
+                        rank_by_block
+                            .get(&requirement.block_id)
+                            .copied()
+                            .unwrap_or(usize::MAX),
+                        index,
+                    )
+                })
+                .collect();
+            ranked.sort_by_key(|(rank, index)| (*rank, *index));
+            let relevant: Vec<usize> = ranked
+                .into_iter()
+                .take(MAX_DIRECTION_REQUIREMENTS)
+                .map(|(_, index)| index)
                 .collect();
             (direction, relevant)
         })
         .collect();
-    let mut steps = vec!["Подготовка требований".to_string()];
+
+    let mut steps = vec!["Определение нового объёма".to_string()];
     for (direction, relevant) in &plan {
         if !relevant.is_empty() {
             steps.push(format!("Оценка направления «{}»", direction.title()));
         }
     }
+    steps.push("Проверка результата".to_string());
     steps.push("Сборка отчёта".to_string());
     let total_steps = steps.len();
+    let active_directions = plan
+        .iter()
+        .filter(|(_, relevant)| !relevant.is_empty())
+        .count();
     progress(AnalysisProgress {
         current: 1,
         total: total_steps,
         title: steps[0].clone(),
         detail: format!(
-            "Извлечено требований: {} · активных направлений: {}",
-            candidates.len(),
-            plan.iter()
-                .filter(|(_, relevant)| !relevant.is_empty())
-                .count()
+            "Работ исполнителя: {} блоков · направлений: {}",
+            scope_blocks.len(),
+            active_directions
         ),
         steps: steps.clone(),
     });
@@ -148,9 +505,15 @@ fn analyze_connector_with_progress(
 
         let user_prompt =
             build_direction_user_prompt(document, direction, members, &candidates, &relevant);
-        let raw = connector
-            .complete(&direction_system_prompt(direction), &user_prompt)
+        let direction_response = connector
+            .complete_with_usage(&direction_system_prompt(direction), &user_prompt)
             .map_err(|error| format!("Направление «{}»: {error}", direction.title()))?;
+        record_llm_usage(
+            &mut usage,
+            &format!("Оценка · {}", direction.title()),
+            &direction_response,
+        );
+        let raw = direction_response.text;
         let answer = parse_direction_answer(&raw).map_err(|error| {
             format!(
                 "Направление «{}»: некорректный ответ: {error}",
@@ -240,8 +603,7 @@ fn analyze_connector_with_progress(
             if missing.is_empty() {
                 continue;
             }
-            let Some(block) = document
-                .blocks
+            let Some(block) = scope_blocks
                 .iter()
                 .find(|block| block.id == mismatch.block_id)
             else {
@@ -268,7 +630,7 @@ fn analyze_connector_with_progress(
         for risk in answer_risks {
             let mut citations: Vec<Citation> = Vec::new();
             for block_id in risk.block_ids {
-                if let Some(block) = document.blocks.iter().find(|block| block.id == block_id)
+                if let Some(block) = scope_blocks.iter().find(|block| block.id == block_id)
                     && !citations
                         .iter()
                         .any(|citation: &Citation| citation.block_id == block_id)
@@ -312,6 +674,87 @@ fn analyze_connector_with_progress(
         });
     }
 
+    current_step += 1;
+    progress(AnalysisProgress {
+        current: current_step.min(total_steps),
+        total: total_steps,
+        title: steps
+            .get(current_step.saturating_sub(1))
+            .cloned()
+            .unwrap_or_else(|| "Проверка результата".to_string()),
+        detail: "Проверяю, что фичи относятся к работам исполнителя".to_string(),
+        steps: steps.clone(),
+    });
+    if !requirements.is_empty() {
+        let verify_user_prompt =
+            build_verifier_user_prompt(document, &groups, &categories, &requirements);
+        let verify_response = connector
+            .complete_with_usage(scope_verifier_system_prompt(), &verify_user_prompt)
+            .map_err(|error| format!("Проверка результата: {error}"))?;
+        record_llm_usage(&mut usage, "Проверка результата", &verify_response);
+        let raw_verify = verify_response.text;
+        let verify_answer: VerifyAnswer = extract_json_object(&raw_verify)
+            .and_then(|value| {
+                serde_json::from_value(value).map_err(|error| format!("схема ответа: {error}"))
+            })
+            .map_err(|error| format!("Проверка результата: некорректный ответ: {error}"))?;
+        let mut rejected_ids: HashSet<usize> = HashSet::new();
+        let mut rejected_any = false;
+        for reject in verify_answer.rejected {
+            let _ = reject.reason;
+            rejected_ids.insert(reject.block_id);
+            rejected_any = true;
+        }
+        if rejected_any {
+            let affected_directions: HashSet<Direction> = requirements
+                .iter()
+                .filter(|feature| rejected_ids.contains(&feature.block_id))
+                .map(|feature| feature.direction)
+                .collect();
+            requirements.retain(|feature| !rejected_ids.contains(&feature.block_id));
+            for direction in &mut directions {
+                if !affected_directions.contains(&direction.direction) {
+                    continue;
+                }
+                let kept: Vec<&RequirementEstimate> = requirements
+                    .iter()
+                    .filter(|feature| feature.direction == direction.direction)
+                    .collect();
+                direction.requirement_count = kept.len();
+                if kept.is_empty() {
+                    direction.hours = 0.0;
+                    direction.confidence = 0.0;
+                    direction.rationale =
+                        "После проверки новые работы для этого направления не подтверждены."
+                            .to_string();
+                } else {
+                    direction.hours = round_half(kept.iter().map(|feature| feature.hours).sum());
+                    let weight: f32 = kept.iter().map(|feature| feature.hours.max(0.5)).sum();
+                    direction.confidence = clamp_confidence(
+                        kept.iter()
+                            .map(|feature| feature.confidence * feature.hours.max(0.5))
+                            .sum::<f32>()
+                            / weight.max(0.01),
+                    );
+                }
+            }
+            for risk in &mut risks {
+                risk.citations
+                    .retain(|citation| !rejected_ids.contains(&citation.block_id));
+            }
+            risks.retain(|risk| !risk.citations.is_empty());
+            for mismatch in &mut mismatches {
+                mismatch
+                    .citations
+                    .retain(|citation| !rejected_ids.contains(&citation.block_id));
+            }
+            mismatches.retain(|mismatch| !mismatch.citations.is_empty());
+        }
+        if requirements.is_empty() {
+            return Err("Проверка объёма не подтвердила ни одной работы исполнителя".to_string());
+        }
+    }
+
     for (index, requirement) in requirements.iter_mut().enumerate() {
         requirement.id = format!("R-{:03}", index + 1);
     }
@@ -350,6 +793,9 @@ fn analyze_connector_with_progress(
         mismatches,
         risks,
         warnings: Vec::new(),
+        scope_sections,
+        scope_blocks: scope_block_ids,
+        usage,
     };
     refresh_report_metrics(&mut report, document, members);
     Ok(report)
@@ -371,7 +817,21 @@ pub fn refresh_report_metrics(
         .sum::<f32>()
         / total_hours;
 
-    let candidate_blocks = extract_requirements(document);
+    let scope_document = if report.scope_blocks.is_empty() {
+        document.clone()
+    } else {
+        let included: HashSet<usize> = report.scope_blocks.iter().copied().collect();
+        DocumentRecord {
+            blocks: document
+                .blocks
+                .iter()
+                .filter(|block| included.contains(&block.id))
+                .cloned()
+                .collect(),
+            ..document.clone()
+        }
+    };
+    let candidate_blocks = extract_requirements(&scope_document);
     let mut expected_blocks: Vec<usize> = Vec::new();
     for candidate in &candidate_blocks {
         if !expected_blocks.contains(&candidate.block_id) {
@@ -585,11 +1045,13 @@ fn clamp_confidence(value: f32) -> f32 {
 }
 
 fn round_half(value: f32) -> f32 {
-    (value * 2.0).round() / 2.0
+    let rounded = (value * 2.0).round() / 2.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 fn round1(value: f32) -> f32 {
-    (value * 10.0).round() / 10.0
+    let rounded = (value * 10.0).round() / 10.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 #[cfg(test)]
@@ -638,6 +1100,13 @@ mod tests {
         ]
     }
 
+    fn all_sections(document: &DocumentRecord) -> Vec<String> {
+        top_level_sections(document)
+            .into_iter()
+            .map(|section| section.key)
+            .collect()
+    }
+
     struct MockConnector {
         calls: Mutex<Vec<String>>,
     }
@@ -655,8 +1124,25 @@ mod tests {
             "Mock LLM"
         }
 
-        fn complete(&self, _system: &str, user: &str) -> Result<String, String> {
+        fn complete(&self, system: &str, user: &str) -> Result<String, String> {
             self.calls.lock().unwrap().push(user.to_string());
+            if system == scope_classifier_system_prompt() {
+                let groups: Vec<String> = user
+                    .split("[id=")
+                    .skip(1)
+                    .filter_map(|part| part.split(' ').next())
+                    .filter_map(|value| value.parse::<usize>().ok())
+                    .map(|id| {
+                        format!(
+                            "{{\"id\": {id}, \"category\": \"new_work\", \"reason\": \"mock\"}}"
+                        )
+                    })
+                    .collect();
+                return Ok(format!("{{\"groups\": [{}]}}", groups.join(",")));
+            }
+            if system == scope_verifier_system_prompt() {
+                return Ok("{\"rejected\": []}".to_string());
+            }
             let block_id = user
                 .split("block_id=")
                 .nth(1)
@@ -701,6 +1187,192 @@ mod tests {
         assert!(report.mismatches.iter().any(|item| {
             item.missing_skills == vec!["Kubernetes".to_string()] && item.citations.len() == 1
         }));
+        assert!(!report.scope_sections.is_empty());
+        assert!(!report.scope_blocks.is_empty());
+        assert!(mock.calls.lock().unwrap().len() >= 4);
+    }
+
+    fn modernization_document() -> (DocumentRecord, usize, usize) {
+        let markdown = "\
+## 1. Существующая система
+- Система уже поддерживает авторизацию пользователей и роли доступа.
+
+## 3. Модернизация системы
+- Необходимо реализовать новый адаптивный интерфейс оператора и интеграцию с 1С.
+";
+        let blocks = crate::document::split_markdown(markdown, false);
+        let existing_id = blocks
+            .iter()
+            .find(|block| {
+                block.kind != BlockKind::Heading && block.text.contains("уже поддерживает")
+            })
+            .map(|block| block.id)
+            .unwrap_or(0);
+        let new_id = blocks
+            .iter()
+            .find(|block| {
+                block.kind != BlockKind::Heading && block.text.contains("реализовать новый")
+            })
+            .map(|block| block.id)
+            .unwrap_or(0);
+        (
+            DocumentRecord {
+                id: 2,
+                name: "modernization.md".to_string(),
+                source_path: "/tmp/modernization.md".to_string(),
+                format: "md".to_string(),
+                markdown: markdown.to_string(),
+                blocks,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            existing_id,
+            new_id,
+        )
+    }
+
+    struct ScopeMock {
+        reject_block: Option<usize>,
+    }
+
+    impl LlmConnector for ScopeMock {
+        fn name(&self) -> &'static str {
+            "Scope Mock"
+        }
+
+        fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+            if system == scope_classifier_system_prompt() {
+                let ids: Vec<usize> = user
+                    .split("[id=")
+                    .skip(1)
+                    .filter_map(|part| part.split(' ').next())
+                    .filter_map(|value| value.parse::<usize>().ok())
+                    .collect();
+                let groups: Vec<String> = ids
+                    .into_iter()
+                    .map(|id| {
+                        let category = if id == 0 { "context" } else { "new_work" };
+                        format!(
+                            "{{\"id\": {id}, \"category\": \"{category}\", \"reason\": \"mock\"}}"
+                        )
+                    })
+                    .collect();
+                return Ok(format!("{{\"groups\": [{}]}}", groups.join(",")));
+            }
+            if system == scope_verifier_system_prompt() {
+                if let Some(block_id) = self.reject_block {
+                    return Ok(format!(
+                        "{{\"rejected\": [{{\"block_id\": {block_id}, \"reason\": \"existing\"}}]}}"
+                    ));
+                }
+                return Ok("{\"rejected\": []}".to_string());
+            }
+            let block_id = user
+                .split("block_id=")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            Ok(format!(
+                r#"{{"hours": 12, "confidence": 0.8, "estimates": [{{"block_id": {block_id}, "hours": 12, "confidence": 0.8}}], "mismatches": [], "risks": []}}"#
+            ))
+        }
+
+        fn complete_with_usage(&self, system: &str, user: &str) -> Result<LlmResponse, String> {
+            let text = self.complete(system, user)?;
+            Ok(LlmResponse {
+                text,
+                usage: Some(UsageStats {
+                    requests: 1,
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    reasoning_tokens: 5,
+                    cache_read_tokens: 10,
+                    cache_write_tokens: 2,
+                    cost_usd: 0.01,
+                    available: true,
+                }),
+            })
+        }
+    }
+
+    #[test]
+    fn scope_classification_excludes_existing_system_blocks() {
+        let (document, existing_id, new_id) = modernization_document();
+        let connector = ScopeMock { reject_block: None };
+        let sections: Vec<String> = top_level_sections(&document)
+            .into_iter()
+            .map(|section| section.key)
+            .collect();
+        let report = analyze_connector_with_progress(
+            &document,
+            &members(),
+            &connector,
+            "scope-mock",
+            &sections,
+            &|_| {},
+        )
+        .expect("analysis");
+        assert!(!report.requirements.is_empty());
+        assert!(
+            report
+                .requirements
+                .iter()
+                .all(|feature| feature.block_id == new_id)
+        );
+        assert!(!report.scope_blocks.contains(&existing_id));
+        assert!(report.scope_blocks.contains(&new_id));
+        assert!(report.usage.total.available);
+        assert_eq!(
+            report.usage.total.requests as usize,
+            report.usage.stages.len()
+        );
+        assert_eq!(
+            report.usage.total.input_tokens,
+            100 * report.usage.total.requests as u64
+        );
+        assert_eq!(
+            report.usage.total.total_tokens(),
+            137 * report.usage.total.requests as u64
+        );
+        assert!(
+            (report.usage.total.cost_usd - 0.01 * report.usage.total.requests as f64).abs() < 1e-9
+        );
+        assert!(
+            report
+                .scope_sections
+                .iter()
+                .any(|title| title.contains("Модернизация"))
+        );
+        assert!(
+            report
+                .scope_sections
+                .iter()
+                .any(|title| title.contains("Существующая"))
+        );
+        let only_existing = vec![top_level_sections(&document)[0].key.clone()];
+        let error = analyze_connector_with_progress(
+            &document,
+            &members(),
+            &connector,
+            "scope-mock",
+            &only_existing,
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("не найдено работ исполнителя"));
+    }
+
+    #[test]
+    fn verification_rejection_fails_when_no_features_remain() {
+        let (document, _existing_id, new_id) = modernization_document();
+        let connector = ScopeMock {
+            reject_block: Some(new_id),
+        };
+        let error = analyze_with_connector(&document, &members(), &connector).unwrap_err();
+        assert!(
+            error.contains("не подтвердила ни одной работы"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -779,7 +1451,24 @@ mod tests {
             fn name(&self) -> &'static str {
                 "Empty features LLM"
             }
-            fn complete(&self, _: &str, _: &str) -> Result<String, String> {
+            fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+                if system == scope_classifier_system_prompt() {
+                    let groups: Vec<String> = user
+                        .split("[id=")
+                        .skip(1)
+                        .filter_map(|part| part.split(' ').next())
+                        .filter_map(|value| value.parse::<usize>().ok())
+                        .map(|id| {
+                            format!(
+                                "{{\"id\": {id}, \"category\": \"new_work\", \"reason\": \"mock\"}}"
+                            )
+                        })
+                        .collect();
+                    return Ok(format!("{{\"groups\": [{}]}}", groups.join(",")));
+                }
+                if system == scope_verifier_system_prompt() {
+                    return Ok("{\"rejected\": []}".to_string());
+                }
                 Ok(r#"{"hours": 12, "confidence": 0.7, "estimates": [], "mismatches": [], "risks": []}"#.to_string())
             }
         }
@@ -797,7 +1486,24 @@ mod tests {
             fn name(&self) -> &'static str {
                 "Risk LLM"
             }
-            fn complete(&self, _: &str, user: &str) -> Result<String, String> {
+            fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+                if system == scope_classifier_system_prompt() {
+                    let groups: Vec<String> = user
+                        .split("[id=")
+                        .skip(1)
+                        .filter_map(|part| part.split(' ').next())
+                        .filter_map(|value| value.parse::<usize>().ok())
+                        .map(|id| {
+                            format!(
+                                "{{\"id\": {id}, \"category\": \"new_work\", \"reason\": \"mock\"}}"
+                            )
+                        })
+                        .collect();
+                    return Ok(format!("{{\"groups\": [{}]}}", groups.join(",")));
+                }
+                if system == scope_verifier_system_prompt() {
+                    return Ok("{\"rejected\": []}".to_string());
+                }
                 let block_id = user
                     .split("block_id=")
                     .nth(1)
@@ -833,11 +1539,14 @@ mod tests {
         let mock = MockConnector::new();
         let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let collected = updates.clone();
+        let probe_document = document();
+        let sections = all_sections(&probe_document);
         let report = analyze_connector_with_progress(
-            &document(),
+            &probe_document,
             &members(),
             &mock,
             "mock-model",
+            &sections,
             &move |progress: AnalysisProgress| {
                 collected.lock().unwrap().push(progress);
             },
@@ -861,6 +1570,11 @@ mod tests {
             updates
                 .iter()
                 .any(|update| update.title.contains("Оценка направления"))
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.title.contains("Проверка результата"))
         );
     }
 

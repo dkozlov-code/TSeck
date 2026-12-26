@@ -19,8 +19,8 @@ use crate::db::Store;
 use crate::document;
 use crate::llm;
 use crate::model::{
-    AnalysisReport, Citation, ConnectorSettings, Direction, DocumentInfo, DocumentRecord,
-    LlmProvider, MismatchItem, RiskItem, RiskSeverity, TeamMember,
+    AnalysisReport, AnalysisUsage, Citation, ConnectorSettings, Direction, DocumentInfo,
+    DocumentRecord, LlmProvider, MismatchItem, RiskItem, RiskSeverity, TeamMember, UsageStats,
 };
 use crate::rag::{self, RagAnswer};
 use crate::report;
@@ -182,6 +182,8 @@ struct TseckApp {
     llm_ready: bool,
     sidebar_collapsed: bool,
     selected_direction: Option<Direction>,
+    scope_document_id: Option<i64>,
+    selected_sections: Vec<String>,
     dashboard_picker_open: bool,
     document_expanded: bool,
     document_scroll: ScrollHandle,
@@ -239,6 +241,16 @@ impl TseckApp {
             analysis::refresh_report_metrics(report, document, &members);
         }
         let selected_direction = analysis.as_ref().and_then(default_direction);
+        let scope_document_id = active_document.as_ref().map(|document| document.id);
+        let selected_sections = active_document
+            .as_ref()
+            .map(|document| {
+                document::top_level_sections(document)
+                    .into_iter()
+                    .map(|section| section.key)
+                    .collect()
+            })
+            .unwrap_or_default();
         let app = Self {
             store,
             tab: Tab::Dashboard,
@@ -260,6 +272,8 @@ impl TseckApp {
             llm_ready,
             sidebar_collapsed: false,
             selected_direction,
+            scope_document_id,
+            selected_sections,
             dashboard_picker_open: false,
             document_expanded: false,
             document_scroll: ScrollHandle::new(),
@@ -930,6 +944,7 @@ impl TseckApp {
                 self.analysis = analysis;
                 self.status = Some(format!("Открыт документ «{}»", document.name));
                 self.active_document = Some(document);
+                self.reset_scope_selection();
                 self.error = None;
                 self.selected_direction = self.analysis.as_ref().and_then(default_direction);
                 self.dashboard_picker_open = false;
@@ -979,6 +994,7 @@ impl TseckApp {
                             .latest_analysis_for_document(document.id)
                             .unwrap_or(None)
                     });
+                    self.reset_scope_selection();
                     if let (Some(document), Some(report)) =
                         (self.active_document.as_ref(), self.analysis.as_mut())
                     {
@@ -1057,6 +1073,43 @@ impl TseckApp {
         .detach();
     }
 
+    fn reset_scope_selection(&mut self) {
+        if let Some(document) = &self.active_document {
+            self.scope_document_id = Some(document.id);
+            self.selected_sections = document::top_level_sections(document)
+                .into_iter()
+                .map(|section| section.key)
+                .collect();
+        } else {
+            self.scope_document_id = None;
+            self.selected_sections.clear();
+        }
+    }
+
+    fn toggle_scope_section(&mut self, key: String, cx: &mut Context<Self>) {
+        let document_id = self.active_document.as_ref().map(|document| document.id);
+        if document_id.is_some() && self.scope_document_id != document_id {
+            self.reset_scope_selection();
+        }
+        if let Some(index) = self
+            .selected_sections
+            .iter()
+            .position(|current| current == &key)
+        {
+            self.selected_sections.remove(index);
+        } else {
+            self.selected_sections.push(key);
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    fn select_all_sections(&mut self, cx: &mut Context<Self>) {
+        self.reset_scope_selection();
+        self.error = None;
+        cx.notify();
+    }
+
     fn start_analysis(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -1067,6 +1120,19 @@ impl TseckApp {
             cx.notify();
             return;
         };
+        let selected_sections = if self.scope_document_id == Some(document.id) {
+            self.selected_sections.clone()
+        } else {
+            document::top_level_sections(&document)
+                .into_iter()
+                .map(|section| section.key)
+                .collect()
+        };
+        if selected_sections.is_empty() {
+            self.error = Some("Отметьте хотя бы один раздел ТЗ для анализа".to_string());
+            cx.notify();
+            return;
+        }
         self.busy = true;
         self.error = None;
         self.status = Some("Идёт анализ…".to_string());
@@ -1085,10 +1151,11 @@ impl TseckApp {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    let report = analysis::analyze_with_progress(
+                    let report = analysis::analyze_with_scope(
                         &document,
                         &members,
                         &settings,
+                        &selected_sections,
                         move |progress| {
                             let _ = sender.send(progress);
                         },
@@ -1561,6 +1628,120 @@ impl TseckApp {
         )
     }
 
+    fn render_scope_selector(
+        &self,
+        document: &DocumentRecord,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = theme::active();
+        let sections = document::top_level_sections(document);
+        let synced = self.scope_document_id == Some(document.id);
+        let selected_count = sections
+            .iter()
+            .filter(|section| !synced || self.selected_sections.contains(&section.key))
+            .count();
+        let all_selected = selected_count == sections.len();
+        let mut chips = div().w_full().min_w(px(0.0)).flex().flex_wrap().gap_2();
+        for (index, section) in sections.iter().enumerate() {
+            let selected = !synced || self.selected_sections.contains(&section.key);
+            let key = section.key.clone();
+            let hover_bg = t.bg_layer_02;
+            let chip = div()
+                .id(format!("scope-section-{}-{index}", document.id))
+                .min_w(px(0.0))
+                .max_w(px(260.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(RADIUS_ROW))
+                .bg(rgb(if selected { t.bg_layer_02 } else { t.bg_input }))
+                .border_1()
+                .border_color(rgb(if selected {
+                    t.text_accent
+                } else {
+                    t.border_base
+                }))
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(hover_bg)))
+                .child(if selected {
+                    icon("icons/check.svg", 14.0, t.text_accent).into_any_element()
+                } else {
+                    div()
+                        .flex_none()
+                        .size(px(14.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(rgb(t.border_strong))
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(if selected { t.text_base } else { t.text_muted }))
+                        .child(section.title.clone()),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_scope_section(key.clone(), cx);
+                }));
+            chips = chips.child(chip);
+        }
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .rounded(px(RADIUS_PANEL))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Разделы для анализа"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(t.text_muted))
+                                    .child(format!(
+                                        "Отмечено {} из {}. Внутри выбранных разделов модель сама отделит существующую систему от работ исполнителя.",
+                                        selected_count,
+                                        sections.len()
+                                    )),
+                            ),
+                    )
+                    .child(ui_button(
+                        format!("scope-select-all-{}", document.id),
+                        "Выбрать все",
+                        false,
+                        self.busy || all_selected,
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.select_all_sections(cx)),
+                    )),
+            )
+            .child(chips)
+    }
+
     fn render_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = page_column(
             "Дашборд",
@@ -1752,7 +1933,8 @@ impl TseckApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(header_row);
+            .child(header_row)
+            .child(self.render_scope_selector(document, cx));
 
         if let Some(error) = &self.error {
             content = content.child(
@@ -2512,12 +2694,25 @@ impl TseckApp {
                     .text_color(rgb(t.text_muted))
                     .child(report.summary.clone()),
             )
-            .child(div().text_xs().text_color(rgb(t.text_faint)).child(format!(
-                "Оценка от {}",
-                document_date_label(&report.generated_at)
-            )));
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(t.text_muted))
+                    .child(format!(
+                        "Оценка от {}{}",
+                        document_date_label(&report.generated_at),
+                        if report.scope_sections.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · разделы: {}", report.scope_sections.join(", "))
+                        }
+                    )),
+            );
 
-        let details = div()
+        let mut details = div()
             .w_full()
             .min_w(px(0.0))
             .flex()
@@ -2527,8 +2722,14 @@ impl TseckApp {
             .child(fade_up(
                 format!("mismatches-card-{doc_id}"),
                 mismatches_card,
-            ))
-            .child(fade_up(format!("meta-card-{doc_id}"), meta));
+            ));
+        if report.usage.total.requests > 0 || report.usage.total.available {
+            details = details.child(fade_up(
+                format!("usage-card-{doc_id}"),
+                usage_card(&report.usage, &t),
+            ));
+        }
+        details = details.child(fade_up(format!("meta-card-{doc_id}"), meta));
 
         page.child(
             content
@@ -4057,6 +4258,7 @@ fn self_after_import(
     if let Some(document) = saved {
         app.status = Some(format!("Документ «{}» загружен", document.name));
         app.active_document = Some(document.clone());
+        app.reset_scope_selection();
         app.qa_history.clear();
         app.question_input.clear();
         app.dashboard_picker_open = false;
@@ -4540,6 +4742,197 @@ fn model_option(
             this.model_menu_open = false;
             cx.notify();
         }))
+}
+
+fn format_count(value: u64) -> String {
+    let digits: Vec<char> = value.to_string().chars().collect();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.iter().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(*ch);
+    }
+    out
+}
+
+fn format_usd(value: f64) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        "$0.00".to_string()
+    } else if value < 0.01 {
+        format!("${value:.4}")
+    } else {
+        format!("${value:.2}")
+    }
+}
+
+fn usage_stat_block(t: &theme::Theme, label: &str, value: String) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w(px(150.0))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_3()
+        .rounded(px(RADIUS_ROW))
+        .bg(rgb(t.bg_layer_02))
+        .border_1()
+        .border_color(rgb(t.border_base))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(t.text_muted))
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .font_family(theme::FONT_MONO)
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(t.text_base))
+                .child(value),
+        )
+}
+
+fn usage_token_details(stats: &UsageStats, t: &theme::Theme) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .whitespace_normal()
+        .text_xs()
+        .text_color(rgb(t.text_muted))
+        .child(format!(
+            "Вход: {} · Выход: {} · Рассуждения: {} · Кэш чтение: {} · Кэш запись: {}",
+            format_count(stats.input_tokens),
+            format_count(stats.output_tokens),
+            format_count(stats.reasoning_tokens),
+            format_count(stats.cache_read_tokens),
+            format_count(stats.cache_write_tokens),
+        ))
+}
+
+fn usage_card(usage: &AnalysisUsage, t: &theme::Theme) -> gpui::Div {
+    let total = &usage.total;
+    let available = total.available;
+    let mut card = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_5()
+        .bg(rgb(t.bg_layer_01))
+        .border_1()
+        .border_color(rgb(t.border_base))
+        .rounded(px(RADIUS_PANEL))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Статистика запросов"),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .child(usage_stat_block(t, "Запросов", total.requests.to_string()))
+                .child(usage_stat_block(
+                    t,
+                    "Токенов",
+                    if available {
+                        format_count(total.total_tokens())
+                    } else {
+                        "нет данных".to_string()
+                    },
+                ))
+                .child(usage_stat_block(
+                    t,
+                    "Стоимость",
+                    if available {
+                        format_usd(total.cost_usd)
+                    } else {
+                        "нет данных".to_string()
+                    },
+                )),
+        );
+    if available {
+        card = card.child(usage_token_details(total, t));
+        if !usage.stages.is_empty() {
+            let mut stages = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.text_muted))
+                        .child("По этапам"),
+                );
+            for stage in &usage.stages {
+                let stats = &stage.stats;
+                let tokens = if stats.available {
+                    format_count(stats.total_tokens())
+                } else {
+                    "—".to_string()
+                };
+                let cost = if stats.available {
+                    format_usd(stats.cost_usd)
+                } else {
+                    "—".to_string()
+                };
+                stages = stages.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(RADIUS_ROW))
+                        .bg(rgb(t.bg_layer_02))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(140.0))
+                                .text_xs()
+                                .text_color(rgb(t.text_base))
+                                .child(stage.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::FONT_MONO)
+                                .text_xs()
+                                .text_color(rgb(t.text_faint))
+                                .child(format!(
+                                    "{} запр. · {} ток. · {}",
+                                    stats.requests, tokens, cost
+                                )),
+                        ),
+                );
+            }
+            card = card.child(stages);
+        }
+    } else {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgb(t.text_muted))
+                .child("Детальные токены и стоимость недоступны для этого способа подключения."),
+        );
+    }
+    card
 }
 
 fn spinner(id: String, size_px: f32, color: u32) -> impl IntoElement {

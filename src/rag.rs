@@ -282,8 +282,12 @@ pub struct RagAnswer {
 
 impl RagIndex {
     pub fn build(document: &DocumentRecord) -> Self {
+        Self::build_from_blocks(&document.blocks)
+    }
+
+    pub fn build_from_blocks(blocks: &[Block]) -> Self {
         let mut chunks = Vec::new();
-        for block in &document.blocks {
+        for block in blocks {
             if block.kind == BlockKind::Heading {
                 continue;
             }

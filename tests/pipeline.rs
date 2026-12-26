@@ -25,7 +25,22 @@ impl LlmConnector for MockLlm {
     fn name(&self) -> &'static str {
         "Mock LLM"
     }
-    fn complete(&self, _system: &str, user: &str) -> Result<String, String> {
+    fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+        if system == tseck::llm::scope_classifier_system_prompt() {
+            let groups: Vec<String> = user
+                .split("[id=")
+                .skip(1)
+                .filter_map(|part| part.split(' ').next())
+                .filter_map(|value| value.parse::<usize>().ok())
+                .map(|id| {
+                    format!("{{\"id\": {id}, \"category\": \"new_work\", \"reason\": \"mock\"}}")
+                })
+                .collect();
+            return Ok(format!("{{\"groups\": [{}]}}", groups.join(",")));
+        }
+        if system == tseck::llm::scope_verifier_system_prompt() {
+            return Ok("{\"rejected\": []}".to_string());
+        }
         let block_id = user
             .split("block_id=")
             .nth(1)

@@ -211,6 +211,48 @@ pub fn split_markdown(markdown: &str, paged: bool) -> Vec<Block> {
     blocks
 }
 
+/// Top-level document section used by the pre-analysis scope selector.
+#[derive(Debug, Clone)]
+pub struct TopLevelSection {
+    pub key: String,
+    pub title: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub block_count: usize,
+}
+
+/// Group document blocks into top-level sections by the first heading path
+/// element. Blocks before the first heading form the preamble section.
+pub fn top_level_sections(document: &DocumentRecord) -> Vec<TopLevelSection> {
+    let mut sections: Vec<TopLevelSection> = Vec::new();
+    for block in &document.blocks {
+        let key = block
+            .heading_path
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "__preamble__".to_string());
+        if let Some(section) = sections.iter_mut().find(|section| section.key == key) {
+            section.line_start = section.line_start.min(block.line_start);
+            section.line_end = section.line_end.max(block.line_end);
+            section.block_count += 1;
+        } else {
+            let title = if key == "__preamble__" {
+                "Вступление и сокращения".to_string()
+            } else {
+                key.clone()
+            };
+            sections.push(TopLevelSection {
+                key,
+                title,
+                line_start: block.line_start,
+                line_end: block.line_end,
+                block_count: 1,
+            });
+        }
+    }
+    sections
+}
+
 /// Extract requirement-like blocks in document order.
 pub fn extract_requirements(document: &DocumentRecord) -> Vec<Requirement> {
     let mut scored: Vec<(usize, &Block)> = Vec::new();

@@ -6,14 +6,27 @@ use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
 use crate::document::truncate_chars;
-use crate::model::{ConnectorSettings, Direction, LlmProvider};
+use crate::model::{ConnectorSettings, Direction, LlmProvider, UsageStats};
 
 const MAX_PROMPT_CHARS: usize = 60_000;
+
+/// Raw model output plus optional CLI-reported token/cost statistics.
+#[derive(Debug, Clone)]
+pub struct LlmResponse {
+    pub text: String,
+    pub usage: Option<UsageStats>,
+}
 
 /// A transport that sends a system+user prompt and returns raw model output.
 pub trait LlmConnector: Send + Sync {
     fn name(&self) -> &'static str;
     fn complete(&self, system: &str, user: &str) -> Result<String, String>;
+
+    /// Complete a prompt and return CLI usage statistics when available.
+    fn complete_with_usage(&self, system: &str, user: &str) -> Result<LlmResponse, String> {
+        self.complete(system, user)
+            .map(|text| LlmResponse { text, usage: None })
+    }
 }
 
 /// Build the configured LLM connector. Misconfiguration is reported before
@@ -432,14 +445,28 @@ impl LlmConnector for OpenCodeConnector {
     }
 
     fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+        self.complete_with_usage(system, user)
+            .map(|response| response.text)
+    }
+
+    fn complete_with_usage(&self, system: &str, user: &str) -> Result<LlmResponse, String> {
         let prompt = combine_prompt(system, user);
         let mut command = Command::new(&self.program);
-        command.arg("run");
+        // Provide an explicit session title: otherwise OpenCode asks an
+        // auxiliary model to generate one, which looks like unexpected
+        // requests to unrelated models (for example Luna) in provider logs.
+        command
+            .arg("run")
+            .arg("--title")
+            .arg("TSeck: оценка ТЗ")
+            .arg("--format")
+            .arg("json");
         if !self.model.is_empty() {
             command.arg("--model").arg(&self.model);
         }
         command.arg(&prompt);
-        run_cli(command, &self.program, "OpenCode")
+        let output = run_cli(command, &self.program, "OpenCode")?;
+        Ok(parse_opencode_json_output(&output))
     }
 }
 
@@ -467,9 +494,87 @@ impl LlmConnector for ChatGptConnector {
     }
 }
 
+fn parse_opencode_json_output(output: &str) -> LlmResponse {
+    let mut current_text = String::new();
+    let mut text = String::new();
+    let mut usage = UsageStats::default();
+    let mut saw_event = false;
+    for line in output.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        saw_event = true;
+        match kind {
+            "step_start" => current_text.clear(),
+            "text" => {
+                if let Some(chunk) = value
+                    .get("part")
+                    .and_then(|part| part.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    current_text.push_str(chunk);
+                }
+            }
+            "step_finish" => {
+                if !current_text.is_empty() {
+                    text = std::mem::take(&mut current_text);
+                }
+                let part = &value["part"];
+                let mut step = UsageStats {
+                    requests: 1,
+                    available: true,
+                    ..UsageStats::default()
+                };
+                if let Some(cost) = part.get("cost").and_then(Value::as_f64) {
+                    step.cost_usd = cost;
+                }
+                if let Some(tokens) = part.get("tokens") {
+                    step.input_tokens = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+                    step.output_tokens = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    step.reasoning_tokens =
+                        tokens.get("reasoning").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(cache) = tokens.get("cache") {
+                        step.cache_read_tokens =
+                            cache.get("read").and_then(Value::as_u64).unwrap_or(0);
+                        step.cache_write_tokens =
+                            cache.get("write").and_then(Value::as_u64).unwrap_or(0);
+                    }
+                }
+                usage.add(&step);
+            }
+            _ => {}
+        }
+    }
+    if !current_text.is_empty() {
+        text = current_text;
+    }
+    if !saw_event || (text.is_empty() && usage.requests == 0) {
+        return LlmResponse {
+            text: output.to_string(),
+            usage: None,
+        };
+    }
+    LlmResponse {
+        text: if text.is_empty() {
+            output.to_string()
+        } else {
+            text
+        },
+        usage: (usage.requests > 0).then_some(usage),
+    }
+}
+
 fn combine_prompt(system: &str, user: &str) -> String {
     let combined = format!(
-        "{}\n\n{}",
+        "{}\n\n{}\n\nВАЖНО: Не вызывай инструменты, не читай файлы и не выполняй команды. \
+         Используй только текст этого запроса и верни только требуемый ответ.",
         truncate_chars(system, MAX_PROMPT_CHARS / 3),
         truncate_chars(user, MAX_PROMPT_CHARS)
     );
@@ -579,6 +684,52 @@ pub fn extract_json_object(raw: &str) -> Result<Value, String> {
     Ok(value)
 }
 
+/// System prompt for the first analysis stage: classify every document group
+/// as existing-system context, new executor work, obligation or ignore.
+pub fn scope_classifier_system_prompt() -> &'static str {
+    "Ты — эксперт по техническим заданиям на модернизацию IT-систем. Твоя задача —\
+     отделить описание уже существующей системы и общий контекст от работ, которые\
+     должен выполнить исполнитель.\n\
+     Классифицируй каждый предложенный раздел/группу блоков:\n\
+     - context — описание существующей системы, её модулей, целей, задач, характеристик,\
+     терминов и общих сведений; это НЕ работы исполнителя;\n\
+     - new_work — конкретные работы по модернизации, доработке, развитию или внедрению:\
+     что нужно создать, изменить, интегрировать или настроить;\n\
+     - obligation — обязанности исполнителя: документирование, передача результатов,\
+     приёмка, гарантийная поддержка, интеллектуальная собственность и т.п.;\n\
+     - ignore — титул, сокращения, служебные или пустые разделы.\n\
+     Правила:\n\
+     - Заголовки важны, но смотри и на содержимое: если раздел называется «Модернизация»,\
+     это new_work/obligation; если раздел описывает уже работающую систему — context.\n\
+     - Типичная структура ТЗ на модернизацию: «Общие сведения», «Характеристики системы»\
+     и описание существующих модулей — context; раздел «Модернизация системы», «Состав работ»\
+     и подразделы о реализуемых изменениях — new_work; «Документирование», «Интеллектуальная\
+     собственность», «Передача результатов», «Порядок приёмки», «Гарантийная поддержка»,\
+     «Дополнительные требования» — obligation.\n\
+     - Не относи к new_work повторное описание существующих функций.\n\
+     - Если раздел смешанный, выбирай категорию по основной цели; сомнительные\
+     описательные пункты — context.\n\
+     - В reason кратко объясни решение.\n\
+     Верни СТРОГО один JSON-объект без Markdown:\n\
+     {\"groups\":[{\"id\":целое число,\"category\":\"context|new_work|obligation|ignore\",\"reason\":\"кратко\"}]}\n\
+     Верни решение для КАЖДОГО id из списка."
+}
+
+/// System prompt for the post-estimation verification stage: reject features
+/// that actually describe the existing system instead of executor work.
+pub fn scope_verifier_system_prompt() -> &'static str {
+    "Ты — контролёр качества анализа технического задания на модернизацию.\
+     Проверь список фич, которые модель выделила как работы исполнителя.\n\
+     Отклони фичу, если она относится к описанию уже существующей системы, её текущим\
+     функциям, характеристикам или целям, либо не является работой исполнителя по новому объёму.\n\
+     Оставь фичи, которые прямо описывают новые или изменяемые работы исполнителя\
+     (модернизация, доработка, внедрение, а также документация/приёмка/гарантия как\
+     обязанности исполнителя). Не отклоняй фичу только потому, что она кажется мелкой.\n\
+     Верни СТРОГО один JSON-объект без Markdown:\n\
+     {\"rejected\":[{\"block_id\":целое число,\"reason\":\"кратко\"}]}\n\
+     Если все фичи относятся к работам исполнителя, верни {\"rejected\":[]}."
+}
+
 /// System prompt for one work direction. The response format and citation
 /// invariants are fixed in code; users cannot edit prompts.
 pub fn direction_system_prompt(direction: Direction) -> String {
@@ -605,7 +756,7 @@ pub fn direction_system_prompt(direction: Direction) -> String {
          - Учитывай только новые работы направления «{title}»; если новых требований направления нет — верни hours: 0.\n\
          - Если в ТЗ не хватает деталей (объёмы, НФТ, точность, перечень форм, дизайн-система, матрица устройств и т.п.), делай разумные допущения и закладывай запас 15% в часы затронутых новых работ, но НЕ превращай это в риск и не занижай из-за этого confidence.\n\
          - confidence: если новые требования понятны и команда покрывает стек, держи уверенность в диапазоне 0.75–0.90; снижай её только при реальной неопределённости объёма новых работ или нехватке критичной компетенции.\n\
-         - estimates должны покрывать ключевые новые требования направления; сумма оценок может отличаться от hours. В estimates не включай блоки, описывающие существующую систему.\n\
+         - estimates должны перечислять ВСЕ самостоятельные новые работы/функции направления из переданных блоков, а не только ключевые: одна фича — одна конкретная работа; не сворачивай список до нескольких пунктов и не пропускай отдельные требования; сумма оценок может отличаться от hours. В estimates не включай блоки, описывающие существующую систему.\n\
          - risks — только явные угрозы нового объёма, подтверждённые цитатой: противоречия между требованиями, нереалистичные сроки, прямое отсутствие обязательных для сдачи условий приёмки/безопасности/метрик, либо блокирующая неопределённость новых работ. Обычные пробелы в деталях и особенности существующей системы риском НЕ считай — делай допущение и закладывай запас в часы. Не дублируй один и тот же риск; обычно 0–1 риск на направление, при отсутствии явных угроз верни пустой список.\n\
          - mismatches — только нехватка критичной компетенции для новых работ; не считай несоответствием отсутствие роли, если её закрывает смежный специалист.\n\
          - severity: high — только если проблема блокирует сдачу, делает новые работы невыполнимыми или прямо противоречит другим требованиям; medium — заметно влияет на сроки или объём, но решается в рабочем порядке; low — некритичное уточнение; сомневаешься между medium и high — выбирай medium; сомневаешься, указывать ли риск — не указывай.\n\
@@ -636,6 +787,26 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[test]
+    fn opencode_json_output_extracts_text_tokens_and_cost() {
+        let output = concat!(
+            "{\"type\":\"step_start\"}\n",
+            "{\"type\":\"text\",\"part\":{\"text\":\"{\\\"hours\\\": 8}\"}}\n",
+            "{\"type\":\"step_finish\",\"part\":{\"cost\":0.0125,\"tokens\":{\"input\":100,\"output\":20,\"reasoning\":5,\"cache\":{\"read\":50,\"write\":10}}}}\n"
+        );
+        let response = parse_opencode_json_output(output);
+        assert_eq!(response.text, "{\"hours\": 8}");
+        let usage = response.usage.expect("usage");
+        assert_eq!(usage.requests, 1);
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.reasoning_tokens, 5);
+        assert_eq!(usage.cache_read_tokens, 50);
+        assert_eq!(usage.cache_write_tokens, 10);
+        assert!((usage.cost_usd - 0.0125).abs() < 1e-9);
+        assert!(usage.available);
+    }
 
     #[test]
     fn default_prompt_separates_existing_system_from_modernization_scope() {
@@ -759,7 +930,11 @@ mod tests {
         let parsed = extract_json_object(&output).unwrap();
         assert_eq!(parsed["hours"], 4);
         let opencode_log = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(opencode_log.contains("run --model provider/model sys"));
+        assert!(
+            opencode_log
+                .contains("run --title TSeck: оценка ТЗ --format json --model provider/model sys"),
+            "unexpected OpenCode args: {opencode_log}"
+        );
 
         let codex = ChatGptConnector {
             program: program.display().to_string(),
