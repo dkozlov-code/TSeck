@@ -16,6 +16,17 @@ use crate::model::{
     MismatchItem, RequirementEstimate, RiskItem, RiskSeverity, TeamMember,
 };
 
+/// Progress report emitted while an analysis is running.
+#[derive(Clone, Debug)]
+pub struct AnalysisProgress {
+    /// 1-based current stage (0 before stage planning completed).
+    pub current: usize,
+    pub total: usize,
+    pub title: String,
+    pub detail: String,
+    pub steps: Vec<String>,
+}
+
 /// Run the configured LLM analysis. Any connector or model error is returned
 /// to the caller; no offline/heuristic report is produced as a fallback.
 pub fn analyze(
@@ -23,8 +34,18 @@ pub fn analyze(
     members: &[TeamMember],
     settings: &ConnectorSettings,
 ) -> Result<AnalysisReport, String> {
+    analyze_with_progress(document, members, settings, |_| {})
+}
+
+/// Run the configured LLM analysis and report progress stages to `progress`.
+pub fn analyze_with_progress(
+    document: &DocumentRecord,
+    members: &[TeamMember],
+    settings: &ConnectorSettings,
+    progress: impl Fn(AnalysisProgress) + Send,
+) -> Result<AnalysisReport, String> {
     let connector = build_connector(settings)?;
-    analyze_with_connector(document, members, connector.as_ref())
+    analyze_connector_with_progress(document, members, connector.as_ref(), &progress)
 }
 
 /// Analysis with an explicitly supplied connector (used by tests and callers
@@ -33,6 +54,15 @@ pub fn analyze_with_connector(
     document: &DocumentRecord,
     members: &[TeamMember],
     connector: &dyn LlmConnector,
+) -> Result<AnalysisReport, String> {
+    analyze_connector_with_progress(document, members, connector, &|_| {})
+}
+
+fn analyze_connector_with_progress(
+    document: &DocumentRecord,
+    members: &[TeamMember],
+    connector: &dyn LlmConnector,
+    progress: &dyn Fn(AnalysisProgress),
 ) -> Result<AnalysisReport, String> {
     let candidates = extract_requirements(document);
     if candidates.is_empty() {
@@ -54,18 +84,47 @@ pub fn analyze_with_connector(
         })
         .collect();
 
+    let plan: Vec<(Direction, Vec<usize>)> = Direction::ALL
+        .into_iter()
+        .map(|direction| {
+            let relevant: Vec<usize> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| candidate_directions[*index] == direction)
+                .map(|(index, _)| index)
+                .collect();
+            (direction, relevant)
+        })
+        .collect();
+    let mut steps = vec!["Подготовка требований".to_string()];
+    for (direction, relevant) in &plan {
+        if !relevant.is_empty() {
+            steps.push(format!("Оценка направления «{}»", direction.title()));
+        }
+    }
+    steps.push("Сборка отчёта".to_string());
+    let total_steps = steps.len();
+    progress(AnalysisProgress {
+        current: 1,
+        total: total_steps,
+        title: steps[0].clone(),
+        detail: format!(
+            "Извлечено требований: {} · активных направлений: {}",
+            candidates.len(),
+            plan.iter()
+                .filter(|(_, relevant)| !relevant.is_empty())
+                .count()
+        ),
+        steps: steps.clone(),
+    });
+
     let mut requirements: Vec<RequirementEstimate> = Vec::new();
     let mut directions: Vec<DirectionEstimate> = Vec::new();
     let mut risks: Vec<RiskItem> = Vec::new();
     let mut mismatches: Vec<MismatchItem> = Vec::new();
+    let mut current_step = 1usize;
 
-    for direction in Direction::ALL {
-        let relevant: Vec<usize> = candidates
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| candidate_directions[*index] == direction)
-            .map(|(index, _)| index)
-            .collect();
+    for (direction, relevant) in plan {
         if relevant.is_empty() {
             directions.push(DirectionEstimate {
                 direction,
@@ -76,6 +135,17 @@ pub fn analyze_with_connector(
             });
             continue;
         }
+        current_step += 1;
+        progress(AnalysisProgress {
+            current: current_step,
+            total: total_steps,
+            title: steps[current_step - 1].clone(),
+            detail: format!(
+                "{} оценивает фичи, часы, риски и несоответствия",
+                connector.name()
+            ),
+            steps: steps.clone(),
+        });
 
         let user_prompt =
             build_direction_user_prompt(document, direction, members, &candidates, &relevant);
@@ -249,6 +319,15 @@ pub fn analyze_with_connector(
     for (index, requirement) in requirements.iter_mut().enumerate() {
         requirement.id = format!("R-{:03}", index + 1);
     }
+
+    current_step += 1;
+    progress(AnalysisProgress {
+        current: current_step.min(total_steps),
+        total: total_steps,
+        title: steps.last().cloned().unwrap_or_default(),
+        detail: "Считаю вероятность, уверенность и собираю отчёт".to_string(),
+        steps: steps.clone(),
+    });
 
     let total_hours = round1(directions.iter().map(|item| item.hours).sum::<f32>());
     if total_hours <= 0.0 {
@@ -695,6 +774,41 @@ mod tests {
         };
         let error = analyze(&document(), &members(), &settings).unwrap_err();
         assert!(error.contains("API-ключ"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn progress_reports_ordered_stages() {
+        let mock = MockConnector::new();
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = updates.clone();
+        let report = analyze_connector_with_progress(
+            &document(),
+            &members(),
+            &mock,
+            &move |progress: AnalysisProgress| {
+                collected.lock().unwrap().push(progress);
+            },
+        )
+        .expect("analysis");
+        assert!(report.used_llm);
+        let updates = updates.lock().unwrap();
+        assert!(updates.len() >= 3);
+        let first = &updates[0];
+        let last = updates.last().unwrap();
+        assert_eq!(first.current, 1);
+        assert_eq!(last.current, last.total);
+        assert_eq!(last.title, "Сборка отчёта");
+        assert_eq!(first.steps.len(), first.total);
+        assert!(
+            updates
+                .windows(2)
+                .all(|pair| pair[1].current >= pair[0].current)
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.title.contains("Оценка направления"))
+        );
     }
 
     #[test]

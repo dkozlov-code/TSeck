@@ -27,6 +27,7 @@ typst = "=0.15.1"
 typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
 typst-as-lib = "=0.18.1"
+typst-svg = "=0.15.1"
 # Local storage: team profile, documents, analysis history and settings.
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
 # LLM connectors (OpenAI-compatible API URL, opencode, ChatGPT/codex).

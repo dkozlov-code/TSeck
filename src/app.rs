@@ -6,14 +6,15 @@ use gpui::{
     ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyBinding,
     KeyDownEvent, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent, OsAction,
     ParentElement, PathPromptOptions, QuitMode, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, div, ease_out_quint, px, relative, rgb, size, svg,
+    StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Transformation, Window,
+    WindowBounds, WindowOptions, actions, deferred, div, ease_out_quint, img, percentage, px,
+    relative, rgb, rgba, size, svg,
 };
 use gpui_platform::application;
 use std::time::Duration;
 
 use crate::VERSION;
-use crate::analysis;
+use crate::analysis::{self, AnalysisProgress};
 use crate::db::Store;
 use crate::document;
 use crate::llm;
@@ -146,6 +147,21 @@ struct CliProbeState {
     probe: Option<llm::CliProbe>,
 }
 
+#[derive(Clone)]
+struct DocumentViewerState {
+    line_start: usize,
+    line_end: usize,
+    block_id: usize,
+    quote: String,
+}
+
+struct PdfPreviewState {
+    pdf_bytes: Vec<u8>,
+    page_paths: Vec<PathBuf>,
+    temp_dir: PathBuf,
+    suggested_name: String,
+}
+
 struct TseckApp {
     store: Store,
     tab: Tab,
@@ -173,6 +189,13 @@ struct TseckApp {
     document_scroll_drag: Option<(f32, usize)>,
     cli_probe: CliProbeState,
     model_menu_open: bool,
+    analysis_progress: Option<AnalysisProgress>,
+    document_viewer: Option<DocumentViewerState>,
+    document_viewer_scroll: ScrollHandle,
+    document_viewer_drag: Option<(f32, usize)>,
+    pdf_preview: Option<PdfPreviewState>,
+    pdf_preview_scroll: ScrollHandle,
+    pdf_preview_drag: Option<(f32, usize)>,
     undo_stack: Vec<(FieldId, String)>,
     redo_stack: Vec<(FieldId, String)>,
     status: Option<String>,
@@ -241,6 +264,13 @@ impl TseckApp {
             document_scroll_drag: None,
             cli_probe: CliProbeState::default(),
             model_menu_open: false,
+            analysis_progress: None,
+            document_viewer: None,
+            document_viewer_scroll: ScrollHandle::new(),
+            document_viewer_drag: None,
+            pdf_preview: None,
+            pdf_preview_scroll: ScrollHandle::new(),
+            pdf_preview_drag: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             status: None,
@@ -271,10 +301,21 @@ impl TseckApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" && self.document_viewer.is_some() {
+            self.document_viewer = None;
+            self.document_viewer_drag = None;
+            cx.notify();
+            return;
+        }
+        if key == "escape" && self.pdf_preview.is_some() {
+            self.cleanup_pdf_preview();
+            cx.notify();
+            return;
+        }
         let Some(field) = self.focused_field else {
             return;
         };
-        let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
         let command = modifiers.platform || modifiers.control;
 
@@ -389,6 +430,43 @@ impl TseckApp {
             let provider = self.settings.provider;
             self.start_cli_probe(provider, cx);
         }
+    }
+
+    fn cleanup_pdf_preview(&mut self) {
+        if let Some(preview) = self.pdf_preview.take() {
+            let _ = std::fs::remove_dir_all(&preview.temp_dir);
+        }
+        self.pdf_preview_drag = None;
+    }
+
+    fn close_pdf_preview(&mut self, cx: &mut Context<Self>) {
+        self.cleanup_pdf_preview();
+        cx.notify();
+    }
+
+    fn open_document_viewer(&mut self, citation: &Citation, cx: &mut Context<Self>) {
+        if self.active_document.is_none() {
+            return;
+        }
+        let line_start = citation.line_start.max(1);
+        let line_end = citation.line_end.max(line_start);
+        let handle = ScrollHandle::new();
+        handle.scroll_to_top_of_item(line_start.saturating_sub(5).saturating_sub(1));
+        self.document_viewer_scroll = handle;
+        self.document_viewer_drag = None;
+        self.document_viewer = Some(DocumentViewerState {
+            line_start,
+            line_end,
+            block_id: citation.block_id,
+            quote: citation.quote.clone(),
+        });
+        cx.notify();
+    }
+
+    fn close_document_viewer(&mut self, cx: &mut Context<Self>) {
+        self.document_viewer = None;
+        self.document_viewer_drag = None;
+        cx.notify();
     }
 
     fn select_theme(&mut self, id: theme::ThemeId, cx: &mut Context<Self>) {
@@ -763,7 +841,7 @@ impl TseckApp {
                     self.model_menu_open = false;
                     self.status = Some(format!(
                         "Настройки сохранены: {}",
-                        self.settings.provider.title()
+                        self.settings.display_label()
                     ));
                 }
                 Err(error) => self.error = Some(error),
@@ -865,6 +943,8 @@ impl TseckApp {
                 self.document_expanded = false;
                 self.document_scroll = ScrollHandle::new();
                 self.document_scroll_drag = None;
+                self.document_viewer = None;
+                self.document_viewer_drag = None;
                 self.qa_history.clear();
                 self.question_input.clear();
             }
@@ -892,6 +972,8 @@ impl TseckApp {
                 self.document_expanded = false;
                 self.document_scroll = ScrollHandle::new();
                 self.document_scroll_drag = None;
+                self.document_viewer = None;
+                self.document_viewer_drag = None;
                 self.qa_history.clear();
                 self.reload_documents();
                 if self.active_document.is_none() {
@@ -989,25 +1071,40 @@ impl TseckApp {
         };
         self.busy = true;
         self.error = None;
-        self.status = Some(format!(
-            "Анализирую «{}» · {}…",
-            document.name,
-            self.settings.provider.title()
-        ));
+        self.status = Some("Идёт анализ…".to_string());
+        self.analysis_progress = Some(AnalysisProgress {
+            current: 0,
+            total: 0,
+            title: "Запуск анализа".to_string(),
+            detail: format!(
+                "Проверяю подключение модели: {}",
+                self.settings.display_label()
+            ),
+            steps: Vec::new(),
+        });
         cx.notify();
         let members = self.members.clone();
         let settings = self.settings.clone();
         let store = self.store.clone();
+        let (sender, receiver) = std::sync::mpsc::channel::<AnalysisProgress>();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    let report = analysis::analyze(&document, &members, &settings)?;
+                    let report = analysis::analyze_with_progress(
+                        &document,
+                        &members,
+                        &settings,
+                        move |progress| {
+                            let _ = sender.send(progress);
+                        },
+                    )?;
                     let save_result = store.save_analysis(&report);
                     Ok::<_, String>((report, save_result))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
+                this.analysis_progress = None;
                 match outcome {
                     Ok((report, save_result)) => {
                         self_after_analysis(this, report, save_result, cx);
@@ -1021,6 +1118,32 @@ impl TseckApp {
             });
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            let mut last: Option<AnalysisProgress> = None;
+            loop {
+                while let Ok(progress) = receiver.try_recv() {
+                    last = Some(progress);
+                }
+                if let Some(progress) = &last {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.busy && this.analysis_progress.is_some() {
+                            this.analysis_progress = Some(progress.clone());
+                            cx.notify();
+                        }
+                    });
+                }
+                let done = this
+                    .update(cx, |this, _| !this.busy || this.analysis_progress.is_none())
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     fn export_pdf(&mut self, cx: &mut Context<Self>) {
@@ -1032,8 +1155,75 @@ impl TseckApp {
             cx.notify();
             return;
         };
+        let suggested_name = format!("tseck-report-{}.pdf", safe_stem(&report.document_name));
+        self.busy = true;
+        self.error = None;
+        self.status = Some("Готовлю предпросмотр PDF…".to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let preview = report::render_pdf_preview(&report)?;
+                    let nonce = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_nanos())
+                        .unwrap_or(0);
+                    let dir = std::env::temp_dir()
+                        .join(format!("tseck-pdf-preview-{}-{nonce}", std::process::id()));
+                    std::fs::create_dir_all(&dir).map_err(|error| {
+                        format!("не удалось создать каталог предпросмотра: {error}")
+                    })?;
+                    let mut page_paths = Vec::with_capacity(preview.page_svgs.len());
+                    for (index, svg) in preview.page_svgs.iter().enumerate() {
+                        let path = dir.join(format!("page-{:02}.svg", index + 1));
+                        std::fs::write(&path, svg).map_err(|error| {
+                            format!("не удалось сохранить страницу предпросмотра: {error}")
+                        })?;
+                        page_paths.push(path);
+                    }
+                    Ok::<_, String>((preview.pdf, page_paths, dir))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok((pdf_bytes, page_paths, temp_dir)) => {
+                        this.error = None;
+                        this.status = Some(format!(
+                            "Предпросмотр PDF готов: страниц — {}",
+                            page_paths.len()
+                        ));
+                        this.cleanup_pdf_preview();
+                        this.pdf_preview_scroll = ScrollHandle::new();
+                        this.pdf_preview_drag = None;
+                        this.pdf_preview = Some(PdfPreviewState {
+                            pdf_bytes,
+                            page_paths,
+                            temp_dir,
+                            suggested_name,
+                        });
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Не удалось подготовить PDF: {error}"));
+                        this.status = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_pdf_from_preview(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(preview) = self.pdf_preview.as_ref() else {
+            return;
+        };
+        let pdf_bytes = preview.pdf_bytes.clone();
+        let suggested = preview.suggested_name.clone();
         let directory = export_directory();
-        let suggested = format!("tseck-report-{}.pdf", safe_stem(&report.document_name));
         let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
         self.busy = true;
         self.error = None;
@@ -1071,8 +1261,7 @@ impl TseckApp {
             let path_for_write = path.clone();
             let result = cx
                 .background_spawn(async move {
-                    let pdf = report::render_pdf(&report)?;
-                    std::fs::write(&path_for_write, pdf).map_err(|error| {
+                    std::fs::write(&path_for_write, pdf_bytes).map_err(|error| {
                         format!("не удалось записать {}: {error}", path_for_write.display())
                     })?;
                     Ok::<PathBuf, String>(path_for_write)
@@ -1084,6 +1273,7 @@ impl TseckApp {
                     Ok(path) => {
                         this.tab = Tab::Dashboard;
                         this.error = None;
+                        this.cleanup_pdf_preview();
                         this.status = Some(format!("PDF сохранён: {}", path.display()));
                     }
                     Err(error) => this.error = Some(error),
@@ -1152,7 +1342,7 @@ impl TseckApp {
                             .text_xs()
                             .text_color(rgb(theme::active().text_muted))
                             .child(div().size(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
-                            .child(self.settings.provider.title()),
+                            .child(self.settings.display_label()),
                     )
                     .child(
                         div()
@@ -1403,6 +1593,7 @@ impl TseckApp {
                 .child("Документ"),
         );
         let picker_open = self.dashboard_picker_open;
+        let mut picker_area = div().relative().w_full().min_w(px(0.0)).flex().flex_col();
         let picker = div()
             .id("dashboard-document-select")
             .w_full()
@@ -1431,7 +1622,8 @@ impl TseckApp {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .whitespace_normal()
+                    .w_full()
+                    .truncate()
                     .text_sm()
                     .child(format!(
                         "{}  ·  {}",
@@ -1448,7 +1640,7 @@ impl TseckApp {
                 18.0,
                 t.text_accent,
             ));
-        selector = selector.child(picker);
+        picker_area = picker_area.child(picker);
         if picker_open {
             let mut list = div()
                 .id("dashboard-document-list")
@@ -1457,6 +1649,8 @@ impl TseckApp {
                 .max_h(px(240.0))
                 .overflow_y_scroll()
                 .scrollbar_width(px(6.0))
+                .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .occlude()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -1464,7 +1658,8 @@ impl TseckApp {
                 .bg(rgb(t.bg_layer_01))
                 .border_1()
                 .border_color(rgb(t.border_strong))
-                .rounded(px(RADIUS_ROW));
+                .rounded(px(RADIUS_ROW))
+                .shadow_lg();
             for info in &self.documents {
                 let id = info.id;
                 let active = id == doc_id;
@@ -1501,8 +1696,20 @@ impl TseckApp {
                     }));
                 list = list.child(row);
             }
-            selector = selector.child(list);
+            picker_area = picker_area.child(
+                deferred(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(relative(1.0))
+                        .w_full()
+                        .pt_1()
+                        .child(list),
+                )
+                .with_priority(2),
+            );
         }
+        selector = selector.child(picker_area);
 
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
         if self.busy {
@@ -1569,6 +1776,13 @@ impl TseckApp {
             );
         }
 
+        if let Some(progress) = &self.analysis_progress {
+            return page.child(content.child(fade_up(
+                format!("analysis-progress-{doc_id}"),
+                analysis_progress_card(progress, &t),
+            )));
+        }
+
         let Some(report) = report else {
             let profile_hint = if self.members.is_empty() {
                 "Профиль команды пуст — добавьте участников на вкладке «Команда».".to_string()
@@ -1612,7 +1826,7 @@ impl TseckApp {
                         .text_color(rgb(t.text_faint))
                         .child(format!(
                             "Модель: {}. Нажмите «Запустить анализ» — модель оценит фичи, часы по направлениям, риски и несоответствия профилю.",
-                            self.settings.provider.title()
+                            self.settings.display_label()
                         )),
                 );
             return page.child(content.child(fade_up(format!("dash-empty-{doc_id}"), card)));
@@ -1696,6 +1910,8 @@ impl TseckApp {
                 ))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -1707,6 +1923,8 @@ impl TseckApp {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .whitespace_normal()
                                 .text_xs()
                                 .text_color(rgb(t.text_faint))
@@ -1763,8 +1981,9 @@ impl TseckApp {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
+                    .w_full()
+                    .grid()
+                    .grid_cols(2)
                     .gap_2()
                     .child(severity_chip("высокие", high, t.danger_fg, &t))
                     .child(severity_chip("средние", medium, t.warning_fg, &t))
@@ -1788,7 +2007,7 @@ impl TseckApp {
             .child(fade_up(format!("metric-conf-{doc_id}"), conf_card))
             .child(fade_up(format!("metric-risk-{doc_id}"), risk_card_metric));
 
-        // ---------------- Hours chart (clickable directions) + distribution ----------------
+        // ---------------- Hours chart (full width, inline feature accordion) ----------------
         let max_hours = report
             .directions
             .iter()
@@ -1796,11 +2015,11 @@ impl TseckApp {
             .fold(0.0f32, f32::max)
             .max(0.1);
         let mut hours_chart = div()
-            .flex_1()
-            .min_w(px(360.0))
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .p_5()
             .bg(rgb(t.bg_layer_01))
             .border_1()
@@ -1809,6 +2028,8 @@ impl TseckApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .items_center()
                     .justify_between()
                     .gap_3()
                     .child(
@@ -1821,7 +2042,7 @@ impl TseckApp {
                         div()
                             .text_xs()
                             .text_color(rgb(t.text_faint))
-                            .child("нажмите на направление"),
+                            .child("нажмите на направление, чтобы раскрыть фичи"),
                     ),
             );
         for direction in Direction::ALL {
@@ -1856,14 +2077,14 @@ impl TseckApp {
                 .gap_2()
                 .p_3()
                 .rounded(px(RADIUS_ROW))
-                .border_1()
-                .border_color(rgb(if selected {
-                    t.text_accent
+                .bg(rgb(if selected {
+                    t.bg_layer_02
                 } else {
                     t.bg_layer_01
                 }))
-                .bg(rgb(if selected {
-                    t.bg_layer_02
+                .border_1()
+                .border_color(rgb(if selected {
+                    t.text_accent
                 } else {
                     t.bg_layer_01
                 }))
@@ -1881,8 +2102,8 @@ impl TseckApp {
                         .child(div().size(px(8.0)).rounded(px(4.0)).bg(rgb(color)))
                         .child(
                             div()
-                                .w(px(84.0))
-                                .text_xs()
+                                .w(px(92.0))
+                                .text_sm()
                                 .font_weight(if selected {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -1912,11 +2133,21 @@ impl TseckApp {
                         )
                         .child(
                             div()
-                                .w(px(64.0))
+                                .w(px(70.0))
+                                .text_right()
                                 .text_sm()
                                 .text_color(rgb(t.text_base))
                                 .font_family(theme::FONT_MONO)
                                 .child(format!("{hours:.1} ч")),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .text_right()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(rgb(t.text_faint))
+                                .child(format!("{count} фич · {:.0}%", confidence * 100.0)),
                         )
                         .child(icon(
                             if selected {
@@ -1924,8 +2155,12 @@ impl TseckApp {
                             } else {
                                 "icons/chevron-down.svg"
                             },
-                            14.0,
-                            t.text_muted,
+                            16.0,
+                            if selected {
+                                t.text_accent
+                            } else {
+                                t.text_muted
+                            },
                         )),
                 )
                 .child(
@@ -1934,171 +2169,174 @@ impl TseckApp {
                         .whitespace_normal()
                         .text_xs()
                         .text_color(rgb(t.text_faint))
-                        .child(format!(
-                            "{count} фич · уверенность {:.0}% · {rationale}",
-                            confidence * 100.0
-                        )),
+                        .child(rationale),
                 );
-            hours_chart = hours_chart.child(row);
-        }
 
-        if let Some(selected) = self.selected_direction {
-            let items: Vec<&crate::model::RequirementEstimate> = report
-                .requirements
-                .iter()
-                .filter(|item| item.direction == selected)
-                .collect();
-            let dir_hours = report
-                .directions
-                .iter()
-                .find(|item| item.direction == selected)
-                .map(|item| item.hours)
-                .unwrap_or(0.0);
-            let mut panel = div()
+            let mut block = div()
                 .w_full()
                 .min_w(px(0.0))
                 .flex()
                 .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded(px(RADIUS_PANEL))
-                .bg(rgb(t.bg_layer_02))
-                .border_1()
-                .border_color(rgb(t.border_base))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("Список фич · {}", selected.title())),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme::FONT_MONO)
-                                .text_xs()
-                                .text_color(rgb(t.text_muted))
-                                .child(format!("{} фич · ~{:.1} ч", items.len(), dir_hours)),
-                        ),
-                );
-            if items.is_empty() {
-                panel = panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(t.text_muted))
-                        .child("Модель не выделила отдельные фичи для этого направления."),
-                );
-            } else {
-                for (index, requirement) in items.iter().enumerate() {
-                    let card = div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(RADIUS_ROW))
-                        .bg(rgb(t.bg_layer_01))
-                        .border_1()
-                        .border_color(rgb(t.border_base))
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .whitespace_normal()
-                                        .text_sm()
-                                        .child(requirement.text.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(4.0))
-                                        .bg(rgb(t.bg_layer_03))
-                                        .font_family(theme::FONT_MONO)
-                                        .text_xs()
-                                        .text_color(rgb(t.text_accent))
-                                        .child(format!("~{:.1} ч", requirement.hours)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .font_family(theme::FONT_MONO)
-                                        .text_xs()
-                                        .text_color(rgb(t.text_faint))
-                                        .child(format!(
-                                            "{} · уверенность {:.0}%",
-                                            requirement.id,
-                                            requirement.confidence * 100.0
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .whitespace_normal()
-                                        .text_xs()
-                                        .text_color(rgb(t.text_faint))
-                                        .child(format!(
-                                            "«{}» — {}",
-                                            crate::document::truncate_chars(
-                                                &requirement.citation.quote,
-                                                140
-                                            ),
-                                            requirement.citation.anchor_label()
-                                        )),
-                                ),
-                        );
-                    panel = panel.child(fade_up(
-                        format!("feature-{doc_id}-{}-{index}", selected.key()),
-                        card,
-                    ));
+                .gap_2()
+                .child(row);
+            if selected {
+                let items: Vec<&crate::model::RequirementEstimate> = report
+                    .requirements
+                    .iter()
+                    .filter(|item| item.direction == direction)
+                    .collect();
+                let mut panel = div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(RADIUS_ROW))
+                    .bg(rgb(t.bg_layer_02))
+                    .border_1()
+                    .border_color(rgb(t.border_base))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Список фич · {}", direction.title())),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_xs()
+                                    .text_color(rgb(t.text_muted))
+                                    .child(format!("{} фич · ~{:.1} ч", items.len(), hours)),
+                            ),
+                    );
+                if items.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(t.text_muted))
+                            .child("Модель не выделила отдельные фичи для этого направления."),
+                    );
+                } else {
+                    for (index, requirement) in items.iter().enumerate() {
+                        let card = div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .rounded(px(RADIUS_ROW))
+                            .bg(rgb(t.bg_layer_01))
+                            .border_1()
+                            .border_color(rgb(t.border_base))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .whitespace_normal()
+                                            .text_sm()
+                                            .child(requirement.text.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(4.0))
+                                            .bg(rgb(t.bg_layer_03))
+                                            .font_family(theme::FONT_MONO)
+                                            .text_xs()
+                                            .text_color(rgb(t.text_accent))
+                                            .child(format!("~{:.1} ч", requirement.hours)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .font_family(theme::FONT_MONO)
+                                            .text_xs()
+                                            .text_color(rgb(t.text_faint))
+                                            .child(format!(
+                                                "{} · уверенность {:.0}%",
+                                                requirement.id,
+                                                requirement.confidence * 100.0
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(220.0))
+                                            .child(citation_row(cx, &requirement.citation)),
+                                    ),
+                            );
+                        panel = panel.child(fade_up(
+                            format!("feature-{doc_id}-{}-{index}", direction.key()),
+                            card,
+                        ));
+                    }
                 }
+                block = block.child(fade_up(
+                    format!("feature-panel-{doc_id}-{}", direction.key()),
+                    panel,
+                ));
             }
-            hours_chart = hours_chart.child(fade_up(
-                format!("feature-panel-{doc_id}-{}", selected.key()),
-                panel,
-            ));
-        } else {
-            hours_chart = hours_chart.child(div().text_xs().text_color(rgb(t.text_faint)).child(
-                "Нажмите на направление выше, чтобы раскрыть список фич с оценкой времени.",
-            ));
+            hours_chart = hours_chart.child(block);
         }
 
+        // ---------------- Distribution (compact, full width) ----------------
         let mut dist_card = div()
-            .flex_1()
-            .min_w(px(240.0))
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap_3()
-            .p_5()
+            .p_4()
             .bg(rgb(t.bg_layer_01))
             .border_1()
             .border_color(rgb(t.border_base))
             .rounded(px(RADIUS_PANEL))
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Распределение часов"),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Распределение часов"),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::FONT_MONO)
+                            .text_xs()
+                            .text_color(rgb(t.text_faint))
+                            .child(format!(
+                                "Всего {:.1} ч · {} направлений",
+                                report.total_hours, active_dirs
+                            )),
+                    ),
             );
         let mut dist_bar = div()
             .w_full()
@@ -2125,6 +2363,7 @@ impl TseckApp {
             }
         }
         dist_card = dist_card.child(dist_bar);
+        let mut legend = div().w_full().min_w(px(0.0)).flex().flex_wrap().gap_3();
         for direction in Direction::ALL {
             let hours = report
                 .directions
@@ -2137,18 +2376,20 @@ impl TseckApp {
             }
             let color = t.direction_color(direction);
             let share = hours / total_hours;
-            dist_card = dist_card.child(
+            legend = legend.child(
                 div()
-                    .w_full()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(rgb(t.bg_layer_02))
                     .child(div().size(px(8.0)).rounded(px(4.0)).bg(rgb(color)))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
                             .text_xs()
+                            .text_color(rgb(t.text_base))
                             .child(direction.title()),
                     )
                     .child(
@@ -2156,38 +2397,25 @@ impl TseckApp {
                             .font_family(theme::FONT_MONO)
                             .text_xs()
                             .text_color(rgb(t.text_muted))
-                            .child(format!("{:.0}%", share * 100.0)),
-                    )
-                    .child(
-                        div()
-                            .w(px(58.0))
-                            .text_right()
-                            .font_family(theme::FONT_MONO)
-                            .text_xs()
-                            .text_color(rgb(t.text_base))
-                            .child(format!("{hours:.1} ч")),
+                            .child(format!("{:.0}% · {:.1} ч", share * 100.0, hours)),
                     ),
             );
         }
-        dist_card = dist_card.child(div().text_xs().text_color(rgb(t.text_faint)).child(format!(
-            "Всего {:.1} ч · {} направлений",
-            report.total_hours, active_dirs
-        )));
+        dist_card = dist_card.child(legend);
 
         let charts = div()
             .w_full()
             .min_w(px(0.0))
             .flex()
-            .flex_wrap()
-            .items_start()
+            .flex_col()
             .gap_4()
             .child(fade_up(format!("hours-chart-{doc_id}"), hours_chart))
             .child(fade_up(format!("dist-card-{doc_id}"), dist_card));
 
         // ---------------- Risks, mismatches, methodology ----------------
         let mut risks_card = div()
-            .flex_1()
-            .min_w(px(300.0))
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap_3()
@@ -2225,13 +2453,13 @@ impl TseckApp {
             );
         } else {
             for risk in &report.risks {
-                risks_card = risks_card.child(risk_card(risk));
+                risks_card = risks_card.child(risk_card(risk, cx));
             }
         }
 
         let mut mismatches_card = div()
-            .flex_1()
-            .min_w(px(300.0))
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap_3()
@@ -2269,7 +2497,7 @@ impl TseckApp {
             );
         } else {
             for mismatch in &report.mismatches {
-                mismatches_card = mismatches_card.child(mismatch_card(mismatch));
+                mismatches_card = mismatches_card.child(mismatch_card(mismatch, cx));
             }
         }
 
@@ -2325,22 +2553,20 @@ impl TseckApp {
             .w_full()
             .min_w(px(0.0))
             .flex()
-            .flex_wrap()
-            .items_start()
+            .flex_col()
             .gap_4()
             .child(fade_up(format!("risks-card-{doc_id}"), risks_card))
             .child(fade_up(
                 format!("mismatches-card-{doc_id}"),
                 mismatches_card,
-            ));
-        let meta = fade_up(format!("meta-card-{doc_id}"), meta);
+            ))
+            .child(fade_up(format!("meta-card-{doc_id}"), meta));
 
         page.child(
             content
                 .child(fade_up(format!("metrics-{doc_id}"), metrics))
                 .child(fade_up(format!("charts-{doc_id}"), charts))
-                .child(details)
-                .child(meta),
+                .child(details),
         )
     }
 
@@ -2771,6 +2997,525 @@ impl TseckApp {
         )
     }
 
+    fn render_pdf_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::active();
+        let Some(preview) = &self.pdf_preview else {
+            return div();
+        };
+        let page_count = preview.page_paths.len();
+        let viewer_height = 540.0f32;
+        let track_height = viewer_height - 16.0;
+        let max_offset = f32::from(self.pdf_preview_scroll.max_offset().y);
+        let offset = (-f32::from(self.pdf_preview_scroll.offset().y)).max(0.0);
+        let ratio = if max_offset > 1.0 {
+            (offset / max_offset).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_height = if max_offset > 1.0 {
+            (track_height * track_height / (track_height + max_offset)).clamp(36.0, track_height)
+        } else {
+            track_height
+        };
+        let thumb_top = ratio * (track_height - thumb_height);
+        let dragging = self.pdf_preview_drag.is_some();
+        let total_pages = page_count.max(1);
+
+        let mut pages_area = div()
+            .id("pdf-preview-scroll")
+            .w_full()
+            .min_w(px(0.0))
+            .h(px(viewer_height))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_4()
+            .p_4()
+            .overflow_y_scroll()
+            .scrollbar_width(px(0.0))
+            .track_scroll(&self.pdf_preview_scroll)
+            .on_scroll(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        for (index, path) in preview.page_paths.iter().enumerate() {
+            pages_area = pages_area.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        img(path.clone())
+                            .w(px(520.0))
+                            .border_1()
+                            .border_color(rgb(t.border_base))
+                            .rounded(px(4.0))
+                            .shadow_md(),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::FONT_MONO)
+                            .text_xs()
+                            .text_color(rgb(t.text_faint))
+                            .child(format!("Страница {} из {}", index + 1, page_count)),
+                    ),
+            );
+        }
+        let track = div()
+            .id("pdf-preview-scrollbar")
+            .absolute()
+            .top(px(8.0))
+            .right(px(2.0))
+            .w(px(10.0))
+            .h(px(track_height))
+            .rounded(px(5.0))
+            .bg(rgb(t.bg_layer_02))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.pdf_preview_drag = Some((
+                        f32::from(event.position.y),
+                        this.pdf_preview_scroll.top_item(),
+                    ));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if let Some((start_y, start_item)) = this.pdf_preview_drag {
+                    let delta = (f32::from(event.position.y) - start_y) / track_height;
+                    let target = (start_item as f32 + delta * total_pages as f32)
+                        .round()
+                        .clamp(0.0, total_pages.saturating_sub(1) as f32)
+                        as usize;
+                    this.pdf_preview_scroll.scroll_to_top_of_item(target);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pdf_preview_drag = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pdf_preview_drag = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(1.0))
+                    .top(px(thumb_top))
+                    .w(px(8.0))
+                    .h(px(thumb_height))
+                    .rounded(px(4.0))
+                    .bg(rgb(if dragging {
+                        t.text_accent
+                    } else {
+                        t.border_strong
+                    })),
+            );
+
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .p_4()
+            .border_b_1()
+            .border_color(rgb(t.border_base))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Предпросмотр PDF"),
+                    )
+                    .child(div().text_xs().text_color(rgb(t.text_muted)).child(format!(
+                        "Страниц: {} · {} · перед сохранением можно пролистать документ",
+                        page_count, preview.suggested_name
+                    ))),
+            )
+            .child(
+                div()
+                    .id("pdf-preview-close-icon")
+                    .flex_none()
+                    .size(px(32.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_ROW))
+                    .bg(rgb(t.bg_layer_02))
+                    .border_1()
+                    .border_color(rgb(t.border_base))
+                    .cursor_pointer()
+                    .hover(move |style| style.border_color(rgb(t.text_accent)))
+                    .child(icon("icons/close.svg", 14.0, t.text_muted))
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.close_pdf_preview(cx)),
+                    ),
+            );
+
+        let footer = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .p_4()
+            .border_t_1()
+            .border_color(rgb(t.border_base))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(t.text_faint))
+                    .child("Отчёт оформлен в светлой теме для печати. Сохранение откроет системный диалог выбора пути."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(ui_button(
+                        "pdf-preview-close",
+                        "Закрыть",
+                        false,
+                        self.busy,
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.close_pdf_preview(cx)),
+                    ))
+                    .child(ui_button(
+                        "pdf-preview-save",
+                        "Сохранить PDF…",
+                        true,
+                        self.busy,
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.save_pdf_from_preview(cx)),
+                    )),
+            );
+
+        let panel = div()
+            .relative()
+            .w_full()
+            .max_w(px(980.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(RADIUS_PANEL))
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_strong))
+            .shadow_lg()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .bg(rgb(t.bg_deep))
+                    .child(pages_area)
+                    .child(track),
+            )
+            .child(footer);
+
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(rgba(0x000000cc))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_pdf_preview(cx)),
+            )
+            .child(panel)
+    }
+
+    fn render_document_viewer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::active();
+        let Some(document) = &self.active_document else {
+            return div();
+        };
+        let (line_start, line_end, block_id, quote) = self
+            .document_viewer
+            .as_ref()
+            .map(|viewer| {
+                (
+                    viewer.line_start,
+                    viewer.line_end.max(viewer.line_start),
+                    viewer.block_id,
+                    viewer.quote.clone(),
+                )
+            })
+            .unwrap_or((1, 1, 0, String::new()));
+        let lines: Vec<&str> = document.markdown.lines().collect();
+        let total_lines = lines.len().max(1);
+        let viewer_height = 540.0f32;
+        let track_height = viewer_height - 16.0;
+        let max_offset = f32::from(self.document_viewer_scroll.max_offset().y);
+        let offset = (-f32::from(self.document_viewer_scroll.offset().y)).max(0.0);
+        let ratio = if max_offset > 1.0 {
+            (offset / max_offset).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_height = if max_offset > 1.0 {
+            (track_height * track_height / (track_height + max_offset)).clamp(36.0, track_height)
+        } else {
+            track_height
+        };
+        let thumb_top = ratio * (track_height - thumb_height);
+        let dragging = self.document_viewer_drag.is_some();
+        let highlight_bg = theme::blend(t.bg_layer_01, t.text_accent, 0.18);
+
+        let mut scroll_area = div()
+            .id("document-viewer-scroll")
+            .w_full()
+            .min_w(px(0.0))
+            .h(px(viewer_height))
+            .flex()
+            .flex_col()
+            .p_4()
+            .pr(px(24.0))
+            .overflow_y_scroll()
+            .scrollbar_width(px(0.0))
+            .track_scroll(&self.document_viewer_scroll)
+            .on_scroll(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        for (index, raw_line) in lines.iter().enumerate() {
+            let line_no = index + 1;
+            let highlighted = line_no >= line_start && line_no <= line_end;
+            let mut row = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .items_start()
+                .gap_3()
+                .px_2()
+                .py_1()
+                .rounded(px(4.0));
+            if highlighted {
+                row = row.bg(rgb(highlight_bg));
+            }
+            row = row
+                .child(
+                    div()
+                        .w(px(44.0))
+                        .flex_none()
+                        .text_right()
+                        .font_family(theme::FONT_MONO)
+                        .text_xs()
+                        .text_color(rgb(if highlighted {
+                            t.text_accent
+                        } else {
+                            t.text_faint
+                        }))
+                        .child(line_no.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(if highlighted {
+                            t.text_base
+                        } else {
+                            t.text_muted
+                        }))
+                        .child(if raw_line.trim().is_empty() {
+                            " ".to_string()
+                        } else {
+                            raw_line.to_string()
+                        }),
+                );
+            scroll_area = scroll_area.child(row);
+        }
+
+        let track = div()
+            .id("document-viewer-scrollbar")
+            .absolute()
+            .top(px(8.0))
+            .right(px(2.0))
+            .w(px(10.0))
+            .h(px(track_height))
+            .rounded(px(5.0))
+            .bg(rgb(t.bg_layer_02))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.document_viewer_drag = Some((
+                        f32::from(event.position.y),
+                        this.document_viewer_scroll.top_item(),
+                    ));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if let Some((start_y, start_item)) = this.document_viewer_drag {
+                    let delta = (f32::from(event.position.y) - start_y) / track_height;
+                    let target = (start_item as f32 + delta * total_lines as f32)
+                        .round()
+                        .clamp(0.0, total_lines.saturating_sub(1) as f32)
+                        as usize;
+                    this.document_viewer_scroll.scroll_to_top_of_item(target);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.document_viewer_drag = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.document_viewer_drag = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(1.0))
+                    .top(px(thumb_top))
+                    .w(px(8.0))
+                    .h(px(thumb_height))
+                    .rounded(px(4.0))
+                    .bg(rgb(if dragging {
+                        t.text_accent
+                    } else {
+                        t.border_strong
+                    })),
+            );
+
+        let close_button = div()
+            .id("document-viewer-close")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(32.0))
+            .px_3()
+            .rounded(px(RADIUS_ROW))
+            .bg(rgb(t.bg_layer_02))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .text_xs()
+            .text_color(rgb(t.text_base))
+            .cursor_pointer()
+            .hover(move |style| style.border_color(rgb(t.text_accent)))
+            .child(icon("icons/close.svg", 14.0, t.text_muted))
+            .child("Закрыть")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_document_viewer(cx)));
+
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .p_4()
+            .border_b_1()
+            .border_color(rgb(t.border_base))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_normal()
+                            .child(format!("Документ · {}", document.name)),
+                    )
+                    .child(div().text_xs().text_color(rgb(t.text_muted)).child(format!(
+                        "Строки {}–{} · блок №{} · {}",
+                        line_start,
+                        line_end,
+                        block_id,
+                        crate::document::truncate_chars(&quote, 120)
+                    ))),
+            )
+            .child(close_button);
+
+        let panel = div()
+            .relative()
+            .w_full()
+            .max_w(px(960.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(RADIUS_PANEL))
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_strong))
+            .shadow_lg()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .bg(rgb(t.bg_input))
+                    .child(scroll_area)
+                    .child(track),
+            );
+
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(rgba(0x000000aa))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_document_viewer(cx)),
+            )
+            .child(panel)
+    }
+
     fn render_qa(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = page_column(
             "Вопросы по ТЗ",
@@ -2840,7 +3585,7 @@ impl TseckApp {
                         .child(entry.answer.answer.clone()),
                 );
             for citation in entry.answer.citations.iter().take(4) {
-                card = card.child(citation_line(citation));
+                card = card.child(citation_row(cx, citation));
             }
             card = card.child(
                 div()
@@ -3263,7 +4008,8 @@ impl Render for TseckApp {
         if !self.llm_ready {
             return self.render_onboarding(cx).into_any_element();
         }
-        div()
+        let root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -3325,14 +4071,29 @@ impl Render for TseckApp {
                             .child(self.render_tab(cx)),
                     ),
             )
-            .child(self.render_footer())
-            .into_any_element()
+            .child(self.render_footer());
+        let mut root = root;
+        if self.document_viewer.is_some() {
+            root = root.child(self.render_document_viewer(cx));
+        }
+        if self.pdf_preview.is_some() {
+            root = root.child(self.render_pdf_preview(cx));
+        }
+        root.into_any_element()
     }
 }
 
 impl Focusable for TseckApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl Drop for TseckApp {
+    fn drop(&mut self) {
+        if let Some(preview) = self.pdf_preview.take() {
+            let _ = std::fs::remove_dir_all(&preview.temp_dir);
+        }
     }
 }
 
@@ -3669,7 +4430,8 @@ fn cli_model_picker(
             .whitespace_normal()
             .child("Модель CLI"),
     );
-    wrap = wrap.child(
+    let mut picker_box = div().relative().w_full().min_w(px(0.0)).flex().flex_col();
+    picker_box = picker_box.child(
         div()
             .id(format!("cli-model-{}", provider.key()))
             .w_full()
@@ -3694,7 +4456,7 @@ fn cli_model_picker(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .whitespace_nowrap()
+                    .truncate()
                     .text_sm()
                     .text_color(rgb(if muted { t.text_muted } else { t.text_base }))
                     .child(label),
@@ -3724,6 +4486,8 @@ fn cli_model_picker(
             .max_h(px(240.0))
             .overflow_y_scroll()
             .scrollbar_width(px(6.0))
+            .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .occlude()
             .flex()
             .flex_col()
             .gap_1()
@@ -3731,7 +4495,8 @@ fn cli_model_picker(
             .bg(rgb(t.bg_layer_01))
             .border_1()
             .border_color(rgb(t.border_strong))
-            .rounded(px(RADIUS_ROW));
+            .rounded(px(RADIUS_ROW))
+            .shadow_lg();
         options = options.child(model_option(
             cx,
             provider,
@@ -3767,8 +4532,20 @@ fn cli_model_picker(
                 options = options.child(model_option(cx, provider, model.clone(), model, selected));
             }
         }
-        wrap = wrap.child(options);
+        picker_box = picker_box.child(
+            deferred(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(relative(1.0))
+                    .w_full()
+                    .pt_1()
+                    .child(options.w_full()),
+            )
+            .with_priority(2),
+        );
     }
+    wrap = wrap.child(picker_box);
     wrap
 }
 
@@ -3834,6 +4611,203 @@ fn model_option(
         }))
 }
 
+fn spinner(id: String, size_px: f32, color: u32) -> impl IntoElement {
+    svg()
+        .path(SharedString::from("icons/spinner.svg"))
+        .size(px(size_px))
+        .text_color(rgb(color))
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(900)).repeat_synced(),
+            |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
+        )
+}
+
+fn analysis_progress_card(progress: &AnalysisProgress, t: &theme::Theme) -> gpui::Div {
+    let total = progress.total.max(1);
+    let current = progress.current.min(total);
+    let fraction = if progress.total == 0 {
+        0.12
+    } else {
+        (current as f32 / total as f32).clamp(0.0, 1.0)
+    };
+    let count_label = if progress.total == 0 {
+        "Подготовка…".to_string()
+    } else {
+        format!("Этап {current} из {total}")
+    };
+    let mut card = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_5()
+        .bg(rgb(t.bg_layer_01))
+        .border_1()
+        .border_color(rgb(t.border_strong))
+        .rounded(px(RADIUS_PANEL))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(spinner(
+                            "analysis-main-spinner".to_string(),
+                            22.0,
+                            t.text_accent,
+                        ))
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Идёт анализ"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_xs()
+                        .text_color(rgb(t.text_accent))
+                        .child(count_label),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.text_base))
+                        .child(progress.title.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(rgb(t.text_muted))
+                        .child(progress.detail.clone()),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(8.0))
+                .rounded(px(4.0))
+                .bg(rgb(t.bg_layer_03))
+                .child(
+                    div()
+                        .h(px(8.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(t.text_accent))
+                        .with_animation(
+                            "analysis-progress-bar",
+                            Animation::new(Duration::from_millis(420))
+                                .with_easing(ease_out_quint()),
+                            move |el, delta| el.w(relative(fraction * delta)),
+                        ),
+                ),
+        );
+    if !progress.steps.is_empty() {
+        let mut steps = div().w_full().min_w(px(0.0)).flex().flex_col().gap_2();
+        for (index, step) in progress.steps.iter().enumerate() {
+            let number = index + 1;
+            let is_done = number < progress.current;
+            let is_current = number == progress.current;
+            let color = if is_done {
+                t.success_fg
+            } else if is_current {
+                t.text_accent
+            } else {
+                t.text_faint
+            };
+            let marker: gpui::AnyElement = if is_done {
+                icon("icons/check.svg", 14.0, t.success_fg).into_any_element()
+            } else if is_current {
+                spinner(
+                    format!("analysis-step-{doc_id}", doc_id = number),
+                    14.0,
+                    t.text_accent,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .size(px(8.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(t.text_faint))
+                    .into_any_element()
+            };
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .p_3()
+                .rounded(px(RADIUS_ROW))
+                .bg(rgb(if is_current {
+                    t.bg_layer_02
+                } else {
+                    t.bg_layer_01
+                }))
+                .border_1()
+                .border_color(rgb(if is_current { t.accent } else { t.border_base }))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(20.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(marker),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_xs()
+                        .font_weight(if is_current {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(color))
+                        .child(step.clone()),
+                );
+            if is_done {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(t.success_fg))
+                        .child("готово"),
+                );
+            } else if is_current {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(t.text_muted))
+                        .child("сейчас"),
+                );
+            }
+            steps = steps.child(row);
+        }
+        card = card.child(steps);
+    }
+    card
+}
+
 fn fade_up(id: impl Into<gpui::ElementId>, element: gpui::Div) -> impl IntoElement {
     element.with_animation(
         id,
@@ -3850,11 +4824,11 @@ fn fade_up(id: impl Into<gpui::ElementId>, element: gpui::Div) -> impl IntoEleme
 fn metric_card(t: &theme::Theme, label: &'static str) -> gpui::Div {
     div()
         .flex_1()
-        .min_w(px(220.0))
+        .min_w(px(190.0))
         .flex()
         .flex_col()
-        .gap_3()
-        .p_5()
+        .gap_2()
+        .p_4()
         .bg(rgb(t.bg_layer_01))
         .border_1()
         .border_color(rgb(t.border_base))
@@ -3925,19 +4899,38 @@ fn severity_chip(
     t: &theme::Theme,
 ) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .items_center()
-        .gap_2()
+        .justify_between()
+        .gap_1()
         .px_2()
         .py_1()
         .rounded(px(4.0))
         .bg(rgb(t.bg_layer_02))
-        .child(div().size(px(6.0)).rounded(px(3.0)).bg(rgb(color)))
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(color)),
+                )
+                .child(div().text_xs().text_color(rgb(t.text_muted)).child(label)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_family(theme::FONT_MONO)
                 .text_xs()
-                .text_color(rgb(t.text_muted))
-                .child(format!("{label}: {count}")),
+                .text_color(rgb(t.text_base))
+                .child(count.to_string()),
         )
 }
 
@@ -4069,7 +5062,7 @@ fn empty_state(title: &'static str, detail: &'static str) -> gpui::Div {
         )
 }
 
-fn risk_card(risk: &RiskItem) -> impl IntoElement {
+fn risk_card(risk: &RiskItem, cx: &mut Context<TseckApp>) -> impl IntoElement {
     let (bg, border, fg) = theme::state_style(risk.severity);
     let mut card = div()
         .w_full()
@@ -4090,6 +5083,9 @@ fn risk_card(risk: &RiskItem) -> impl IntoElement {
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(risk.title.clone()),
@@ -4108,17 +5104,20 @@ fn risk_card(risk: &RiskItem) -> impl IntoElement {
         )
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
                 .text_xs()
                 .text_color(rgb(theme::active().text_muted))
                 .child(risk.detail.clone()),
         );
     for citation in risk.citations.iter().take(3) {
-        card = card.child(citation_line(citation));
+        card = card.child(citation_row(cx, citation));
     }
     card
 }
 
-fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
+fn mismatch_card(mismatch: &MismatchItem, cx: &mut Context<TseckApp>) -> impl IntoElement {
     let (_, _, fg) = theme::state_style(RiskSeverity::Medium);
     let mut card = div()
         .w_full()
@@ -4139,6 +5138,9 @@ fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(mismatch.title.clone()),
@@ -4157,6 +5159,9 @@ fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
         )
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
                 .text_xs()
                 .text_color(rgb(theme::active().text_muted))
                 .child(mismatch.detail.clone()),
@@ -4164,6 +5169,9 @@ fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
     if !mismatch.missing_skills.is_empty() {
         card = card.child(
             div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
                 .text_xs()
                 .text_color(rgb(theme::active().text_base))
                 .child(format!(
@@ -4173,32 +5181,64 @@ fn mismatch_card(mismatch: &MismatchItem) -> impl IntoElement {
         );
     }
     for citation in mismatch.citations.iter().take(2) {
-        card = card.child(citation_line(citation));
+        card = card.child(citation_row(cx, citation));
     }
     card
 }
 
-fn citation_line(citation: &Citation) -> impl IntoElement {
+fn citation_row(cx: &mut Context<TseckApp>, citation: &Citation) -> impl IntoElement {
+    let t = theme::active();
     div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
+        .flex_wrap()
         .items_start()
-        .gap_3()
-        .text_xs()
+        .justify_between()
+        .gap_2()
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(140.0))
                 .whitespace_normal()
-                .text_color(rgb(theme::active().text_faint))
+                .text_xs()
+                .text_color(rgb(t.text_faint))
                 .child(format!("«{}»", citation.quote)),
         )
-        .child(
-            div()
-                .flex_none()
-                .font_family(theme::FONT_MONO)
-                .text_color(rgb(theme::active().text_accent))
-                .child(citation.anchor_label()),
-        )
+        .child(citation_button(cx, citation))
+}
+
+fn citation_button(cx: &mut Context<TseckApp>, citation: &Citation) -> impl IntoElement {
+    let t = theme::active();
+    let citation_for_click = citation.clone();
+    div()
+        .id(format!(
+            "citation-open-{}-{}",
+            citation.block_id, citation.line_start
+        ))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded(px(RADIUS_ROW))
+        .bg(rgb(t.bg_layer_02))
+        .border_1()
+        .border_color(rgb(t.border_base))
+        .text_xs()
+        .text_color(rgb(t.text_accent))
+        .cursor_pointer()
+        .hover(move |style| {
+            style
+                .bg(rgb(t.bg_layer_03))
+                .border_color(rgb(t.text_accent))
+        })
+        .child(icon("icons/open-window.svg", 13.0, t.text_accent))
+        .child(citation.anchor_label())
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.open_document_viewer(&citation_for_click, cx);
+        }))
 }
 
 fn qa_hints() -> impl IntoElement {

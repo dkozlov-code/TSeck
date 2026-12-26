@@ -304,6 +304,27 @@ impl LlmProvider {
     }
 }
 
+impl ConnectorSettings {
+    /// Selected model for the active provider (or a readable default label).
+    pub fn active_model(&self) -> String {
+        let model = match self.provider {
+            LlmProvider::OpenAi => self.openai_model.trim(),
+            LlmProvider::OpenCode => self.opencode_model.trim(),
+            LlmProvider::ChatGpt => self.chatgpt_model.trim(),
+        };
+        if model.is_empty() {
+            "модель по умолчанию".to_string()
+        } else {
+            model.to_string()
+        }
+    }
+
+    /// Human-readable connector + selected model for the header and status.
+    pub fn display_label(&self) -> String {
+        format!("{} · {}", self.provider.title(), self.active_model())
+    }
+}
+
 /// Settings for LLM connectors. Stored locally in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectorSettings {

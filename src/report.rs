@@ -2,13 +2,18 @@ use typst_as_lib::TypstEngine;
 
 use crate::document::truncate_chars;
 use crate::model::{AnalysisReport, Citation, Direction, RiskSeverity};
-use crate::theme;
 
 const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/OpenMono-Regular.ttf");
 const FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/OpenMono-Bold.ttf");
 
-/// Render the audit report to PDF bytes with Typst, fully offline.
-pub fn render_pdf(report: &AnalysisReport) -> Result<Vec<u8>, String> {
+/// Rendered PDF plus one vector preview per page (used by the in-app preview).
+pub struct PdfPreview {
+    pub pdf: Vec<u8>,
+    pub page_svgs: Vec<String>,
+}
+
+/// Compile the report, generate its PDF and SVG previews for every page.
+pub fn render_pdf_preview(report: &AnalysisReport) -> Result<PdfPreview, String> {
     let source = render_typst(report);
     let engine = TypstEngine::builder()
         .main_file(source)
@@ -25,24 +30,35 @@ pub fn render_pdf(report: &AnalysisReport) -> Result<Vec<u8>, String> {
             }
         )
     })?;
-    typst_pdf::pdf(&document, &typst_pdf::PdfOptions::default())
-        .map_err(|error| format!("Typst PDF: {error:?}"))
+    let pdf = typst_pdf::pdf(&document, &typst_pdf::PdfOptions::default())
+        .map_err(|error| format!("Typst PDF: {error:?}"))?;
+    let page_svgs = document
+        .pages()
+        .iter()
+        .map(|page| typst_svg::svg(page, &typst_svg::SvgOptions::default()))
+        .collect();
+    Ok(PdfPreview { pdf, page_svgs })
 }
 
-/// Build the Typst source for a report. One Dark Pro palette + OpenMono.
+/// Render the audit report to PDF bytes with Typst, fully offline.
+pub fn render_pdf(report: &AnalysisReport) -> Result<Vec<u8>, String> {
+    Ok(render_pdf_preview(report)?.pdf)
+}
+
+/// Build the Typst source for a report. Light print palette (One Light-like) + OpenMono.
 pub fn render_typst(report: &AnalysisReport) -> String {
     let mut out = String::new();
     out.push_str(
-        r##"#set page(paper: "a4", margin: (x: 1.7cm, y: 1.6cm), fill: rgb("#282c34"))
-#set text(font: "OpenMono", size: 9pt, lang: "ru", fill: rgb("#abb2bf"))
+        r##"#set page(paper: "a4", margin: (x: 1.7cm, y: 1.6cm), fill: rgb("#ffffff"))
+#set text(font: "OpenMono", size: 9pt, lang: "ru", fill: rgb("#24292f"))
 #set par(leading: 0.72em, spacing: 1em)
 #set heading(numbering: none)
-#let accent = rgb("#61afef")
-#let muted = rgb("#5c6370")
-#let hairline = rgb("#3b4048")
-#let surface = rgb("#2c313a")
-#let paper = rgb("#21252b")
-#let bright = rgb("#d7dae0")
+#let accent = rgb("#0969da")
+#let muted = rgb("#57606a")
+#let hairline = rgb("#d0d7de")
+#let surface = rgb("#f6f8fa")
+#let paper = rgb("#f6f8fa")
+#let bright = rgb("#1f2328")
 #let card(title, value, note) = block(width: 100%, fill: surface, stroke: 0.7pt + hairline, radius: 5pt, inset: 9pt)[
   #text(size: 7.5pt, fill: muted)[#title] \
   #v(3pt)
@@ -126,7 +142,7 @@ pub fn render_typst(report: &AnalysisReport) -> String {
             0.0
         };
         let fill = if hours > 0.0 {
-            format!("rgb(\"#{:06x}\")", theme::direction_color(direction))
+            format!("rgb(\"#{}\")", print_direction_color(direction))
         } else {
             "hairline".to_string()
         };
@@ -284,9 +300,19 @@ fn citations_markup(citations: &[Citation]) -> String {
 
 fn severity_color(severity: RiskSeverity) -> &'static str {
     match severity {
-        RiskSeverity::High => "rgb(\"#e06c75\")",
-        RiskSeverity::Medium => "rgb(\"#e5c07b\")",
-        RiskSeverity::Low => "rgb(\"#98c379\")",
+        RiskSeverity::High => "rgb(\"#cf222e\")",
+        RiskSeverity::Medium => "rgb(\"#9a6700\")",
+        RiskSeverity::Low => "rgb(\"#1a7f37\")",
+    }
+}
+
+fn print_direction_color(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Frontend => "0969da",
+        Direction::Backend => "1a7f37",
+        Direction::DevOps => "8250df",
+        Direction::Qa => "9a6700",
+        Direction::Analytics => "1b7c83",
     }
 }
 
@@ -376,14 +402,18 @@ mod tests {
         assert!(source.contains("Список фич и оценка времени"));
         assert!(source.contains("ТЗ \\[пилот\\] \\#1.txt"));
         assert!(source.contains("OpenMono"));
-        assert!(source.contains("#282c34"));
+        assert!(source.contains("#ffffff"));
+        assert!(source.contains("#24292f"));
+        assert!(!source.contains("#282c34"));
     }
 
     #[test]
-    fn typst_renders_pdf_with_cyrillic() {
+    fn typst_renders_pdf_with_cyrillic_and_svg_preview() {
         let report = sample_report();
-        let pdf = render_pdf(&report).expect("PDF must render");
-        assert!(pdf.starts_with(b"%PDF-"));
-        assert!(pdf.len() > 5_000);
+        let preview = render_pdf_preview(&report).expect("PDF preview must render");
+        assert!(preview.pdf.starts_with(b"%PDF-"));
+        assert!(preview.pdf.len() > 5_000);
+        assert!(!preview.page_svgs.is_empty());
+        assert!(preview.page_svgs.iter().all(|svg| svg.contains("<svg")));
     }
 }
