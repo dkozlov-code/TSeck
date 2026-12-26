@@ -147,6 +147,22 @@ enum ChatEvent {
     Finished(Result<rag::ChatStreamResult, String>),
 }
 
+#[derive(Clone, Copy)]
+enum ChatDrag {
+    Move {
+        start_x: f32,
+        start_y: f32,
+        start_left: f32,
+        start_top: f32,
+    },
+    Resize {
+        start_x: f32,
+        start_y: f32,
+        start_width: f32,
+        start_height: f32,
+    },
+}
+
 #[derive(Clone, Default)]
 struct CliProbeState {
     provider: Option<LlmProvider>,
@@ -192,7 +208,7 @@ struct TseckApp {
     chat_height: f32,
     chat_left: f32,
     chat_top: f32,
-    chat_resize_drag: Option<(f32, f32, f32, f32)>,
+    chat_drag: Option<ChatDrag>,
     theme: theme::Theme,
     llm_ready: bool,
     sidebar_collapsed: bool,
@@ -288,12 +304,12 @@ impl TseckApp {
             chat_scroll: ScrollHandle::new(),
             chat_width: 620.0,
             chat_height: 580.0,
-            chat_left: 560.0,
+            chat_left: 300.0,
             chat_top: 84.0,
-            chat_resize_drag: None,
+            chat_drag: None,
             theme,
             llm_ready,
-            sidebar_collapsed: false,
+            sidebar_collapsed: true,
             selected_direction,
             scope_document_id,
             selected_sections,
@@ -1055,8 +1071,52 @@ impl TseckApp {
         if self.focused_field == Some(FieldId::Question) {
             self.focused_field = None;
         }
-        self.chat_resize_drag = None;
+        self.chat_drag = None;
         cx.notify();
+    }
+
+    fn update_chat_drag(&mut self, event: &MouseMoveEvent, window: &Window) {
+        let Some(drag) = self.chat_drag else {
+            return;
+        };
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width);
+        let viewport_height = f32::from(viewport.height);
+        match drag {
+            ChatDrag::Move {
+                start_x,
+                start_y,
+                start_left,
+                start_top,
+            } => {
+                let delta_x = f32::from(event.position.x) - start_x;
+                let delta_y = f32::from(event.position.y) - start_y;
+                let max_left = (viewport_width - self.chat_width - 12.0).max(12.0);
+                let max_top = (viewport_height - self.chat_height - 12.0).max(12.0);
+                self.chat_left = (start_left + delta_x).clamp(12.0, max_left);
+                self.chat_top = (start_top + delta_y).clamp(12.0, max_top);
+            }
+            ChatDrag::Resize {
+                start_x,
+                start_y,
+                start_width,
+                start_height,
+            } => {
+                let delta_x = f32::from(event.position.x) - start_x;
+                let delta_y = f32::from(event.position.y) - start_y;
+                let max_width = (viewport_width - self.chat_left - 12.0).clamp(380.0, 1100.0);
+                let max_height = (viewport_height - self.chat_top - 12.0).clamp(360.0, 820.0);
+                self.chat_width = (start_width + delta_x).clamp(380.0, max_width);
+                self.chat_height = (start_height + delta_y).clamp(360.0, max_height);
+            }
+        }
+    }
+
+    fn end_chat_drag(&mut self, cx: &mut Context<Self>) {
+        if self.chat_drag.is_some() {
+            self.chat_drag = None;
+            cx.notify();
+        }
     }
 
     fn send_chat(&mut self, cx: &mut Context<Self>) {
@@ -2035,42 +2095,41 @@ impl TseckApp {
         }
         selector = selector.child(picker_area);
 
-        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        let mut toolbar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .p_1()
+            .rounded(px(RADIUS_PANEL))
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_base));
         if self.busy {
-            actions = actions.child(
+            toolbar = toolbar.child(
                 div()
+                    .px_2()
                     .text_xs()
                     .text_color(rgb(t.warning_fg))
                     .child("Идёт анализ…"),
             );
         }
-        actions = actions.child(ui_button(
-            "dashboard-analyze",
-            if report.is_some() {
-                "Обновить анализ"
-            } else {
-                "Запустить анализ"
-            },
-            true,
-            self.busy,
-            cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
-        ));
         if report.is_some() {
-            actions = actions.child(ui_button(
+            toolbar = toolbar.child(toolbar_icon_button(
                 "report-export-pdf",
-                "Экспортировать PDF…",
-                false,
+                "icons/pdf.svg",
+                "Экспорт PDF",
                 self.busy,
                 cx.listener(|this, _: &ClickEvent, _, cx| this.export_pdf(cx)),
             ));
         }
-        actions = actions.child(ui_button(
+        toolbar = toolbar.child(toolbar_icon_button(
             "dashboard-chat",
+            "icons/chat.svg",
             "Чат по ТЗ",
-            false,
             false,
             cx.listener(|this, _: &ClickEvent, window, cx| this.open_chat(window, cx)),
         ));
+        let actions = toolbar;
         let header_row = div()
             .w_full()
             .min_w(px(0.0))
@@ -2157,7 +2216,7 @@ impl TseckApp {
                         .text_xs()
                         .text_color(rgb(t.text_faint))
                         .child(
-                            "Нажмите «Запустить анализ» — приложение оценит фичи, часы по направлениям, риски и несоответствия профилю.",
+                            "Откройте вкладку «Документы» и запустите анализ — приложение оценит фичи, часы по направлениям, риски и несоответствия профилю.",
                         ),
                 );
             return page.child(content.child(fade_up(format!("dash-empty-{doc_id}"), card)));
@@ -2272,7 +2331,7 @@ impl TseckApp {
             ))
             .child(progress_row(
                 format!("cov-bar-{doc_id}"),
-                "Покрытие ТЗ",
+                "Покрытие объёма",
                 report.coverage,
                 t.info_fg,
                 &t,
@@ -3100,13 +3159,23 @@ impl TseckApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("Активный документ: {}", document.name)),
                         )
-                        .child(div().flex_none().child(ui_button(
-                            "doc-analyze",
-                            "Анализировать",
-                            true,
-                            self.busy,
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
-                        ))),
+                        .child(
+                            div().flex_none().child(ui_button(
+                                "doc-analyze",
+                                if self
+                                    .analysis
+                                    .as_ref()
+                                    .is_some_and(|report| report.document_id == document.id)
+                                {
+                                    "Обновить анализ"
+                                } else {
+                                    "Запустить анализ"
+                                },
+                                true,
+                                self.busy,
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
+                            )),
+                        ),
                 )
                 .child(self.render_document_preview(document, cx))
         } else {
@@ -3883,6 +3952,85 @@ impl TseckApp {
             .child(icon("icons/close.svg", 14.0, t.text_muted))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_chat(cx)));
 
+        let drag_area = div()
+            .id("chat-drag-handle")
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.chat_drag = Some(ChatDrag::Move {
+                        start_x: f32::from(event.position.x),
+                        start_y: f32::from(event.position.y),
+                        start_left: this.chat_left,
+                        start_top: this.chat_top,
+                    });
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if matches!(this.chat_drag, Some(ChatDrag::Move { .. })) {
+                    this.update_chat_drag(event, window);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_chat_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_chat_drag(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("icons/drag.svg", 16.0, t.text_muted))
+                    .child(icon("icons/chat.svg", 18.0, t.text_accent))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Чат по ТЗ"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .bg(rgb(if analysis_ready {
+                                t.bg_layer_03
+                            } else {
+                                t.bg_layer_02
+                            }))
+                            .text_xs()
+                            .text_color(rgb(if analysis_ready {
+                                t.text_accent
+                            } else {
+                                t.text_muted
+                            }))
+                            .child(if analysis_ready {
+                                "анализ учтён"
+                            } else {
+                                "без анализа"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(t.text_muted))
+                    .truncate()
+                    .child(document_name),
+            );
+
         let header = div()
             .flex_none()
             .flex()
@@ -3892,56 +4040,7 @@ impl TseckApp {
             .p_4()
             .border_b_1()
             .border_color(rgb(t.border_base))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(icon("icons/qa.svg", 18.0, t.text_accent))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Чат по ТЗ"),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(4.0))
-                                    .bg(rgb(if analysis_ready {
-                                        t.bg_layer_03
-                                    } else {
-                                        t.bg_layer_02
-                                    }))
-                                    .text_xs()
-                                    .text_color(rgb(if analysis_ready {
-                                        t.text_accent
-                                    } else {
-                                        t.text_muted
-                                    }))
-                                    .child(if analysis_ready {
-                                        "анализ учтён"
-                                    } else {
-                                        "без анализа"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(t.text_muted))
-                            .truncate()
-                            .child(document_name),
-                    ),
-            )
+            .child(drag_area)
             .child(close_button);
 
         let hints = [
@@ -4119,6 +4218,10 @@ impl TseckApp {
             .min_h(px(0.0))
             .overflow_y_scroll()
             .scrollbar_width(px(6.0))
+            .occlude()
+            .on_scroll(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .track_scroll(&self.chat_scroll)
             .child(message_list);
 
@@ -4156,17 +4259,18 @@ impl TseckApp {
                     .child(div().flex_none().child(send_button)),
             );
 
-        let resizing = self.chat_resize_drag.is_some();
+        let resizing = matches!(self.chat_drag, Some(ChatDrag::Resize { .. }));
         let resize_handle = div()
             .id("chat-resize-handle")
             .absolute()
             .right(px(0.0))
             .bottom(px(0.0))
-            .size(px(22.0))
+            .size(px(28.0))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .occlude()
             .child(icon(
                 "icons/resize.svg",
                 14.0,
@@ -4180,42 +4284,28 @@ impl TseckApp {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.chat_resize_drag = Some((
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        this.chat_width,
-                        this.chat_height,
-                    ));
+                    this.chat_drag = Some(ChatDrag::Resize {
+                        start_x: f32::from(event.position.x),
+                        start_y: f32::from(event.position.y),
+                        start_width: this.chat_width,
+                        start_height: this.chat_height,
+                    });
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if let Some((start_x, start_y, start_width, start_height)) = this.chat_resize_drag {
-                    let delta_x = f32::from(event.position.x) - start_x;
-                    let delta_y = f32::from(event.position.y) - start_y;
-                    let viewport = window.viewport_size();
-                    let max_width =
-                        (f32::from(viewport.width) - this.chat_left - 12.0).clamp(380.0, 1100.0);
-                    let max_height =
-                        (f32::from(viewport.height) - this.chat_top - 12.0).clamp(360.0, 820.0);
-                    this.chat_width = (start_width + delta_x).clamp(380.0, max_width);
-                    this.chat_height = (start_height + delta_y).clamp(360.0, max_height);
+                if matches!(this.chat_drag, Some(ChatDrag::Resize { .. })) {
+                    this.update_chat_drag(event, window);
                     cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.chat_resize_drag = None;
-                    cx.notify();
-                }),
+                cx.listener(|this, _, _, cx| this.end_chat_drag(cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.chat_resize_drag = None;
-                    cx.notify();
-                }),
+                cx.listener(|this, _, _, cx| this.end_chat_drag(cx)),
             );
 
         let panel = div()
@@ -4232,6 +4322,10 @@ impl TseckApp {
             .border_1()
             .border_color(rgb(t.border_strong))
             .shadow_lg()
+            .occlude()
+            .on_scroll(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -4247,10 +4341,28 @@ impl TseckApp {
             .top(px(0.0))
             .left(px(0.0))
             .size_full()
+            .occlude()
             .bg(rgba(0x00000055))
+            .on_scroll(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close_chat(cx)),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.chat_drag.is_some() {
+                    this.update_chat_drag(event, window);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_chat_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_chat_drag(cx)),
             )
             .child(panel)
     }
@@ -6118,6 +6230,44 @@ fn ui_field(
         );
     }
     wrapper
+}
+
+fn toolbar_icon_button(
+    id: impl Into<String>,
+    icon_path: &'static str,
+    label: &'static str,
+    disabled: bool,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let t = theme::active();
+    let mut button = div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(36.0))
+        .px_3()
+        .rounded(px(RADIUS_ROW))
+        .bg(rgb(t.bg_layer_02))
+        .border_1()
+        .border_color(rgb(t.border_base))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.text_base))
+        .child(icon(icon_path, 18.0, t.text_accent));
+    if disabled {
+        button = button.opacity(0.45);
+    } else {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| {
+                style
+                    .bg(rgb(t.bg_layer_03))
+                    .border_color(rgb(t.text_accent))
+            })
+            .on_click(handler);
+    }
+    button.child(label)
 }
 
 fn ui_button(
