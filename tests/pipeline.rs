@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tseck::analysis;
 use tseck::db::Store;
 use tseck::document;
-use tseck::llm::LlmConnector;
+use tseck::llm::{LlmConnector, PromptSettings};
 use tseck::model::{
-    BlockKind, ConnectorSettings, DocumentRecord, LlmProvider, RiskSeverity, TeamMember,
+    BlockKind, ConnectorSettings, Direction, DocumentRecord, LlmProvider, RiskSeverity, TeamMember,
 };
 use tseck::report;
 
@@ -119,6 +119,25 @@ fn sqlite_store_keeps_profile_settings_documents_and_analysis() {
     assert!(!store.load_llm_ready().expect("fresh onboarding flag"));
     store.mark_llm_ready().expect("mark llm ready");
     assert!(store.load_llm_ready().expect("persisted onboarding flag"));
+
+    let mut prompts = PromptSettings::default();
+    assert!(!prompts.any_custom());
+    prompts.set(
+        Direction::Backend,
+        "Пользовательский промпт backend".to_string(),
+    );
+    store.save_prompt_settings(&prompts).expect("save prompts");
+    let loaded_prompts = store.load_prompt_settings().expect("load prompts");
+    assert_eq!(
+        loaded_prompts.get(Direction::Backend),
+        "Пользовательский промпт backend"
+    );
+    assert!(loaded_prompts.is_custom(Direction::Backend));
+    assert!(!loaded_prompts.is_custom(Direction::Frontend));
+    store
+        .save_prompt_settings(&PromptSettings::default())
+        .expect("reset prompts");
+    assert!(!store.load_prompt_settings().unwrap().any_custom());
 
     let blocks = document::split_markdown(markdown_fixture(), false);
     let parsed = document::ParsedDocument {

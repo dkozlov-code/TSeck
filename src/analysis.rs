@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::db::now_iso;
 use crate::document::{Requirement, extract_requirements, make_citation, truncate_chars};
-use crate::llm::{LlmConnector, build_connector, direction_system_prompt, extract_json_object};
+use crate::llm::{LlmConnector, PromptSettings, build_connector, extract_json_object};
 use crate::model::{
     AnalysisReport, Citation, ConnectorSettings, Direction, DirectionEstimate, DocumentRecord,
     MismatchItem, RequirementEstimate, RiskItem, RiskSeverity, TeamMember,
@@ -44,9 +44,34 @@ pub fn analyze_with_progress(
     settings: &ConnectorSettings,
     progress: impl Fn(AnalysisProgress) + Send,
 ) -> Result<AnalysisReport, String> {
+    analyze_with_prompts(
+        document,
+        members,
+        settings,
+        &PromptSettings::default(),
+        progress,
+    )
+}
+
+/// Run the configured LLM analysis with user-editable direction prompts.
+pub fn analyze_with_prompts(
+    document: &DocumentRecord,
+    members: &[TeamMember],
+    settings: &ConnectorSettings,
+    prompts: &PromptSettings,
+    progress: impl Fn(AnalysisProgress) + Send,
+) -> Result<AnalysisReport, String> {
+    prompts.validate()?;
     let connector = build_connector(settings)?;
     let model = settings.active_model();
-    analyze_connector_with_progress(document, members, connector.as_ref(), &model, &progress)
+    analyze_connector_with_progress(
+        document,
+        members,
+        connector.as_ref(),
+        &model,
+        prompts,
+        &progress,
+    )
 }
 
 /// Analysis with an explicitly supplied connector (used by tests and callers
@@ -56,7 +81,14 @@ pub fn analyze_with_connector(
     members: &[TeamMember],
     connector: &dyn LlmConnector,
 ) -> Result<AnalysisReport, String> {
-    analyze_connector_with_progress(document, members, connector, connector.name(), &|_| {})
+    analyze_connector_with_progress(
+        document,
+        members,
+        connector,
+        connector.name(),
+        &PromptSettings::default(),
+        &|_| {},
+    )
 }
 
 fn analyze_connector_with_progress(
@@ -64,6 +96,7 @@ fn analyze_connector_with_progress(
     members: &[TeamMember],
     connector: &dyn LlmConnector,
     model_label: &str,
+    prompts: &PromptSettings,
     progress: &dyn Fn(AnalysisProgress),
 ) -> Result<AnalysisReport, String> {
     let candidates = extract_requirements(document);
@@ -149,7 +182,7 @@ fn analyze_connector_with_progress(
         let user_prompt =
             build_direction_user_prompt(document, direction, members, &candidates, &relevant);
         let raw = connector
-            .complete(&direction_system_prompt(direction), &user_prompt)
+            .complete(prompts.get(direction), &user_prompt)
             .map_err(|error| format!("Направление «{}»: {error}", direction.title()))?;
         let answer = parse_direction_answer(&raw).map_err(|error| {
             format!(
@@ -405,11 +438,11 @@ pub fn refresh_report_metrics(
     if members.is_empty() {
         risk_score += 0.2;
     }
-    let risk_score = (risk_score.clamp(0.0, 0.25) * 100.0).round() / 100.0;
+    let risk_score = (risk_score.clamp(0.0, 0.2) * 100.0).round() / 100.0;
 
     let team_factor = if members.is_empty() { 0.8 } else { 1.0 };
-    let coverage_factor = 0.6 + 0.4 * coverage;
-    let confidence_factor = 0.55 + 0.45 * confidence;
+    let coverage_factor = 0.8 + 0.2 * coverage;
+    let confidence_factor = 0.65 + 0.35 * confidence;
     let probability = ((coverage_factor * confidence_factor * (1.0 - risk_score) * team_factor)
         .clamp(0.0, 1.0)
         * 1000.0)
@@ -431,7 +464,7 @@ pub fn refresh_report_metrics(
         report.mismatches.len()
     );
     report.probability_formula = format!(
-        "вероятность = (0.6 + 0.4 × покрытие ({coverage:.2})) × (0.55 + 0.45 × уверенность ({confidence:.2})) \
+        "вероятность = (0.8 + 0.2 × покрытие ({coverage:.2})) × (0.65 + 0.35 × уверенность ({confidence:.2})) \
          × (1 − риск ({risk_score:.2})) × командный коэффициент ({team_factor:.2}) = {probability:.3}"
     );
 }
@@ -704,6 +737,52 @@ mod tests {
     }
 
     #[test]
+    fn custom_direction_prompt_is_passed_to_connector() {
+        struct Capture {
+            systems: Mutex<Vec<String>>,
+        }
+        impl LlmConnector for Capture {
+            fn name(&self) -> &'static str {
+                "Capture LLM"
+            }
+            fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+                self.systems.lock().unwrap().push(system.to_string());
+                let block_id = user
+                    .split("block_id=")
+                    .nth(1)
+                    .and_then(|rest| rest.split(' ').next())
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                Ok(format!(
+                    r#"{{"hours": 8, "confidence": 0.8, "estimates": [{{"block_id": {block_id}, "hours": 8, "confidence": 0.8}}], "mismatches": [], "risks": []}}"#
+                ))
+            }
+        }
+        let mut prompts = PromptSettings::default();
+        prompts.set(Direction::Backend, "МОЙ ПРОМПТ BACKEND".to_string());
+        let capture = Capture {
+            systems: Mutex::new(Vec::new()),
+        };
+        let report = analyze_connector_with_progress(
+            &document(),
+            &members(),
+            &capture,
+            "capture-model",
+            &prompts,
+            &|_| {},
+        )
+        .expect("analysis");
+        assert!(report.used_llm);
+        let systems = capture.systems.lock().unwrap();
+        assert!(systems.iter().any(|system| system == "МОЙ ПРОМПТ BACKEND"));
+        assert!(systems.iter().any(|system| {
+            Direction::ALL
+                .into_iter()
+                .any(|direction| system == &crate::llm::direction_system_prompt(direction))
+        }));
+    }
+
+    #[test]
     fn refresh_metrics_keeps_probability_realistic_with_many_risks() {
         let mock = MockConnector::new();
         let mut report = analyze_with_connector(&document(), &members(), &mock).expect("analysis");
@@ -725,13 +804,13 @@ mod tests {
         report.risk_score = 0.9;
         refresh_report_metrics(&mut report, &document(), &members());
         assert!(report.coverage > 0.4, "coverage was {}", report.coverage);
-        assert!(report.risk_score <= 0.25, "risk was {}", report.risk_score);
+        assert!(report.risk_score <= 0.2, "risk was {}", report.risk_score);
         assert!(
             report.probability > 0.4 && report.probability < 0.8,
             "probability was {}",
             report.probability
         );
-        assert!(report.probability_formula.contains("0.6 + 0.4"));
+        assert!(report.probability_formula.contains("0.8 + 0.2"));
         assert!(report.summary.contains("покрытие"));
     }
 
@@ -838,6 +917,7 @@ mod tests {
             &members(),
             &mock,
             "mock-model",
+            &PromptSettings::default(),
             &move |progress: AnalysisProgress| {
                 collected.lock().unwrap().push(progress);
             },

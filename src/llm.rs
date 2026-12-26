@@ -579,8 +579,8 @@ pub fn extract_json_object(raw: &str) -> Result<Value, String> {
     Ok(value)
 }
 
-/// System prompt for one work direction. The model returns a strict JSON
-/// object with direction hours, per-requirement estimates and findings.
+/// Default system prompt for one work direction. It is returned to the user
+/// via Settings, where each direction's prompt can be customized and reset.
 pub fn direction_system_prompt(direction: Direction) -> String {
     let role = match direction {
         Direction::Frontend => "ведущий frontend-архитектор и оценщик IT-проектов",
@@ -590,10 +590,9 @@ pub fn direction_system_prompt(direction: Direction) -> String {
         Direction::Analytics => "ведущий системный и бизнес-аналитик",
     };
     format!(
-        "Ты — {role}. Ты оцениваешь техническое задание (ТЗ) только по направлению «{title}».\n\
-         Оценивай реалистичные трудозатраты команды в часах, не занижай сложность интеграций, безопасности, \
-         производительности и приёмки. Учитывай только требования, относящиеся к направлению «{title}»; \
-         если требований направления нет — верни hours: 0.\n\
+        "Ты — {role}. Ты оцениваешь техническое задание (ТЗ) только по направлению «{title}» для конкретной команды из профиля.\n\
+         Оценивай реальные трудозатраты этой команды: смежные специалисты могут закрывать задачи друг друга (backend — инфраструктуру и DevOps, ML — обработку данных и ДЗЗ, аналитик и backend — приёмочные проверки). Если отдельной роли или технологии нет в профиле, но задача посильна смежному специалисту, включай её в часы направления с разумным запасом и НЕ считай несоответствием. Несоответствие указывай только для действительно редкой или критичной экспертизы, которую команда объективно не покрывает; сомневаешься — не указывай.\n\
+         Если в ТЗ не хватает деталей (объёмы, НФТ, точность, перечень форм, дизайн-система, матрица устройств и т.п.), делай разумные допущения и закладывай запас в часы затронутых работ (ориентировочно 10–20%), но НЕ превращай это в риск и не занижай из-за этого confidence. Учитывай только требования направления «{title}»; если требований направления нет — верни hours: 0.\n\
          \n\
          Верни СТРОГО один JSON-объект без Markdown и пояснений вокруг:\n\
          {{\n\
@@ -608,14 +607,83 @@ pub fn direction_system_prompt(direction: Direction) -> String {
          Требования к ответу:\n\
          - block_id бери только из переданных блоков;\n\
          - estimates должны покрывать ключевые требования направления, сумма оценок может отличаться от hours;\n\
-         - confidence — реалистичная уверенность в оценке с учётом профиля команды; не занижай её только из-за большого объёма ТЗ, если требования понятны и команда покрывает стек;\n\
-         - mismatches — только реальные пробелы профиля: смежный специалист может закрыть задачу (backend может взять DevOps-задачи, frontend — смежные UI-задачи и т.п.), такие задачи учитывай в часах направления с запасом и НЕ считай несоответствием; отмечай несоответствие только если нужна отдельная редкая экспертиза/роль или критичный стек, который команда объективно не покрывает;\n\
-         - risks — только конкретные подтверждённые цитатой проблемы, которые реально угрожают срокам, бюджету или результату: противоречия между разделами ТЗ, нереалистичные сроки, критичные пробелы в приёмке/безопасности/метриках; не считай риском обычные требования, стандартные интеграции, мелкие уточнения или то, что покрыто профилем команды; не дублируй один и тот же риск разными формулировками; обычно 0–2 риска на направление, а при отсутствии существенных проблем верни пустой список;\n\
+         - confidence — реалистичная уверенность в оценке с учётом профиля команды; если требования понятны и команда покрывает стек, держи уверенность в диапазоне 0.75–0.9; снижай её только при реальной неопределённости объёма или нехватке критичной компетенции;\n\
+         - mismatches — только реальные пробелы профиля: смежный специалист может закрыть задачу (backend может взять DevOps-задачи, ML — обработку ДЗЗ, frontend — смежные UI-задачи и т.п.), такие задачи учитывай в часах направления с запасом и НЕ считай несоответствием; отмечай несоответствие только если нужна отдельная редкая экспертиза/роль или критичный стек, который команда объективно не покрывает;\n\
+         - risks — только явные угрозы, подтверждённые цитатой: противоречия между требованиями, нереалистичные или взаимоисключающие сроки, прямое отсутствие обязательных для сдачи условий приёмки/безопасности/метрик, либо блокирующая неопределённость, из-за которой нельзя оценить объём. Обычные пробелы в деталях (не указаны объёмы, точность, перечень форм, дизайн-система, матрица устройств, RPO/RTO и т.п.) риском НЕ считай — делай допущение и закладывай запас в часы. Не дублируй один и тот же риск разными формулировками; обычно 0–1 риск на направление, а при отсутствии явных угроз верни пустой список;\n\
          - severity: high — только если проблема блокирует сдачу, делает ТЗ невыполнимым или прямо противоречит другим требованиям; medium — заметно влияет на сроки или объём, но решается в рабочем порядке; low — некритичное уточнение; сомневаешься между medium и high — выбирай medium; сомневаешься, указывать ли риск — не указывай;\n\
          - не выдумывай цитаты и факты, которых нет во входных данных;\n\
          - все строки на русском языке. Ответ должен быть валидным JSON.",
         title = direction.title()
     )
+}
+
+/// User-editable system prompts for the five analysis directions. Empty values
+/// are normalized to defaults by the settings store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSettings {
+    values: [String; 5],
+}
+
+impl PromptSettings {
+    fn index(direction: Direction) -> usize {
+        match direction {
+            Direction::Frontend => 0,
+            Direction::Backend => 1,
+            Direction::DevOps => 2,
+            Direction::Qa => 3,
+            Direction::Analytics => 4,
+        }
+    }
+
+    pub fn get(&self, direction: Direction) -> &str {
+        &self.values[Self::index(direction)]
+    }
+
+    pub fn get_mut(&mut self, direction: Direction) -> &mut String {
+        &mut self.values[Self::index(direction)]
+    }
+
+    pub fn set(&mut self, direction: Direction, value: String) {
+        self.values[Self::index(direction)] = value;
+    }
+
+    pub fn reset(&mut self, direction: Direction) {
+        self.values[Self::index(direction)] = direction_system_prompt(direction);
+    }
+
+    pub fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_custom(&self, direction: Direction) -> bool {
+        self.get(direction).trim() != direction_system_prompt(direction).trim()
+    }
+
+    pub fn any_custom(&self) -> bool {
+        Direction::ALL
+            .into_iter()
+            .any(|direction| self.is_custom(direction))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for direction in Direction::ALL {
+            if self.get(direction).trim().is_empty() {
+                return Err(format!(
+                    "Промпт направления «{}» не может быть пустым",
+                    direction.title()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for PromptSettings {
+    fn default() -> Self {
+        Self {
+            values: Direction::ALL.map(direction_system_prompt),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -625,6 +693,29 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[test]
+    fn prompt_settings_defaults_are_customizable_and_resettable() {
+        let mut prompts = PromptSettings::default();
+        for direction in Direction::ALL {
+            let text = prompts.get(direction);
+            assert!(text.contains(direction.title()));
+            assert!(text.contains("НЕ считай несоответствием"));
+            assert!(!prompts.is_custom(direction));
+        }
+        assert!(!prompts.any_custom());
+        prompts.set(Direction::Backend, "Мой промпт".to_string());
+        assert!(prompts.is_custom(Direction::Backend));
+        assert!(prompts.any_custom());
+        assert!(prompts.validate().is_ok());
+        prompts.reset(Direction::Backend);
+        assert!(!prompts.any_custom());
+        prompts.set(Direction::Qa, "   ".to_string());
+        assert!(prompts.validate().is_err());
+        prompts.reset_all();
+        assert!(!prompts.any_custom());
+        assert!(prompts.validate().is_ok());
+    }
 
     #[test]
     fn extract_json_handles_fences_and_noise() {

@@ -4,8 +4,10 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::document::ParsedDocument;
+use crate::llm::{PromptSettings, direction_system_prompt};
 use crate::model::{
-    AnalysisReport, ConnectorSettings, DocumentInfo, DocumentRecord, LlmProvider, TeamMember,
+    AnalysisReport, ConnectorSettings, Direction, DocumentInfo, DocumentRecord, LlmProvider,
+    TeamMember,
 };
 use crate::theme::ThemeId;
 
@@ -219,6 +221,50 @@ impl Store {
                 params![key, value],
             )
             .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)
+    }
+
+    pub fn load_prompt_settings(&self) -> Result<PromptSettings, String> {
+        let conn = self.connect()?;
+        let mut prompts = PromptSettings::default();
+        for direction in Direction::ALL {
+            let key = format!("prompt_{}", direction.key());
+            let value: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some(value) = value
+                && !value.trim().is_empty()
+            {
+                prompts.set(direction, value);
+            }
+        }
+        Ok(prompts)
+    }
+
+    pub fn save_prompt_settings(&self, prompts: &PromptSettings) -> Result<(), String> {
+        prompts.validate()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        for direction in Direction::ALL {
+            let key = format!("prompt_{}", direction.key());
+            let value = prompts.get(direction);
+            if value.trim() == direction_system_prompt(direction).trim() {
+                tx.execute("DELETE FROM settings WHERE key = ?1", params![key])
+                    .map_err(db_error)?;
+            } else {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )
+                .map_err(db_error)?;
+            }
         }
         tx.commit().map_err(db_error)
     }
