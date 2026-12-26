@@ -169,8 +169,6 @@ struct TseckApp {
     active_document: Option<DocumentRecord>,
     analysis: Option<AnalysisReport>,
     settings: ConnectorSettings,
-    prompts: llm::PromptSettings,
-    prompt_open: Option<Direction>,
     focus_handle: FocusHandle,
     focused_field: Option<FieldId>,
     new_role: String,
@@ -224,12 +222,6 @@ impl TseckApp {
         let members = store.list_members().unwrap_or_default();
         let documents = store.list_documents().unwrap_or_default();
         let settings = store.load_settings().unwrap_or_default();
-        let prompts = store.load_prompt_settings().unwrap_or_else(|load_error| {
-            error = Some(format!(
-                "Не удалось прочитать настройки промптов: {load_error}"
-            ));
-            llm::PromptSettings::default()
-        });
         let theme = store.load_theme().unwrap_or_default().theme();
         let llm_ready = store.load_llm_ready().unwrap_or(false);
         let active_document = documents
@@ -255,8 +247,6 @@ impl TseckApp {
             active_document,
             analysis,
             settings,
-            prompts,
-            prompt_open: None,
             focus_handle,
             focused_field: None,
             new_role: String::new(),
@@ -850,41 +840,6 @@ impl TseckApp {
         cx.notify();
     }
 
-    fn save_prompts(&mut self, cx: &mut Context<Self>) {
-        match self.store.save_prompt_settings(&self.prompts) {
-            Ok(()) => {
-                self.error = None;
-                self.status = Some("Параметры промптов сохранены".to_string());
-            }
-            Err(error) => self.error = Some(error),
-        }
-        cx.notify();
-    }
-
-    fn reset_prompt(&mut self, direction: Direction, cx: &mut Context<Self>) {
-        self.prompts.reset(direction);
-        match self.store.save_prompt_settings(&self.prompts) {
-            Ok(()) => {
-                self.error = None;
-                self.status = Some(format!("Промпт «{}» сброшен", direction.title()));
-            }
-            Err(error) => self.error = Some(error),
-        }
-        cx.notify();
-    }
-
-    fn reset_all_prompts(&mut self, cx: &mut Context<Self>) {
-        self.prompts.reset_all();
-        match self.store.save_prompt_settings(&self.prompts) {
-            Ok(()) => {
-                self.error = None;
-                self.status = Some("Промпты сброшены".to_string());
-            }
-            Err(error) => self.error = Some(error),
-        }
-        cx.notify();
-    }
-
     fn pick_files(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1125,17 +1080,15 @@ impl TseckApp {
         cx.notify();
         let members = self.members.clone();
         let settings = self.settings.clone();
-        let prompts = self.prompts.clone();
         let store = self.store.clone();
         let (sender, receiver) = std::sync::mpsc::channel::<AnalysisProgress>();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    let report = analysis::analyze_with_prompts(
+                    let report = analysis::analyze_with_progress(
                         &document,
                         &members,
                         &settings,
-                        &prompts,
                         move |progress| {
                             let _ = sender.send(progress);
                         },
@@ -3938,323 +3891,6 @@ impl TseckApp {
             .child(cards)
     }
 
-    fn render_prompts_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let t = theme::active();
-        let any_custom = self.prompts.any_custom();
-        let mut card = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
-            .bg(rgb(t.bg_layer_01))
-            .border_1()
-            .border_color(rgb(t.border_base))
-            .rounded(px(RADIUS_PANEL))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(220.0))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Настройки промптов"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(t.text_muted))
-                                    .child("Безопасные параметры оценки для каждого направления. Изменения применяются при следующем анализе."),
-                            ),
-                    )
-                    .child(ui_button(
-                        "prompts-reset-all",
-                        "Сбросить все",
-                        false,
-                        self.busy || !any_custom,
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.reset_all_prompts(cx)),
-                    )),
-            );
-        for direction in Direction::ALL {
-            let open = self.prompt_open == Some(direction);
-            let custom = self.prompts.is_custom(direction);
-            let config = self.prompts.config(direction);
-            let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.prompt_open = if this.prompt_open == Some(direction) {
-                    None
-                } else {
-                    Some(direction)
-                };
-                cx.notify();
-            });
-            let title_row = div()
-                .id(format!("prompt-toggle-{}", direction.key()))
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .items_center()
-                .gap_3()
-                .cursor_pointer()
-                .on_click(toggle)
-                .child(icon(
-                    if open {
-                        "icons/chevron-up.svg"
-                    } else {
-                        "icons/chevron-down.svg"
-                    },
-                    16.0,
-                    if open { t.text_accent } else { t.text_muted },
-                ))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(t.text_base))
-                        .child(direction.title()),
-                )
-                .when(custom, |this| {
-                    this.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(4.0))
-                            .bg(rgb(t.bg_layer_03))
-                            .text_xs()
-                            .text_color(rgb(t.text_accent))
-                            .child("изменён"),
-                    )
-                });
-            let reset_button = ui_button(
-                format!("prompt-reset-{}", direction.key()),
-                "Сбросить",
-                false,
-                self.busy || !custom,
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_prompt(direction, cx)),
-            );
-            let mut block = div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .rounded(px(RADIUS_ROW))
-                .bg(rgb(if open { t.bg_layer_02 } else { t.bg_layer_01 }))
-                .border_1()
-                .border_color(rgb(if open { t.border_strong } else { t.border_base }))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .p_3()
-                        .child(title_row)
-                        .child(reset_button),
-                );
-            if open {
-                let down_disabled = self.busy || config.buffer_percent == 0;
-                let up_disabled = self.busy || config.buffer_percent >= 40;
-                let buffer_controls = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(ui_button(
-                        format!("prompt-buffer-down-{}", direction.key()),
-                        "−",
-                        false,
-                        down_disabled,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            let config = this.prompts.config_mut(direction);
-                            config.buffer_percent = config.buffer_percent.saturating_sub(5);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .h(px(34.0))
-                            .min_w(px(64.0))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS_ROW))
-                            .bg(rgb(t.bg_layer_01))
-                            .border_1()
-                            .border_color(rgb(t.border_base))
-                            .font_family(theme::FONT_MONO)
-                            .text_sm()
-                            .child(format!("{}%", config.buffer_percent)),
-                    )
-                    .child(ui_button(
-                        format!("prompt-buffer-up-{}", direction.key()),
-                        "+",
-                        false,
-                        up_disabled,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            let config = this.prompts.config_mut(direction);
-                            config.buffer_percent = (config.buffer_percent + 5).min(40);
-                            cx.notify();
-                        }),
-                    ));
-                let mut risk_row = div().flex().flex_wrap().items_center().gap_2();
-                for mode in llm::RiskMode::ALL {
-                    let mode_key = match mode {
-                        llm::RiskMode::Explicit => "explicit",
-                        llm::RiskMode::Balanced => "balanced",
-                        llm::RiskMode::Cautious => "cautious",
-                    };
-                    risk_row = risk_row.child(ui_button(
-                        format!("prompt-risk-{}-{}", direction.key(), mode_key),
-                        mode.title(),
-                        config.risk_mode == mode,
-                        self.busy,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.prompts.config_mut(direction).risk_mode = mode;
-                            cx.notify();
-                        }),
-                    ));
-                }
-                let mut confidence_row = div().flex().flex_wrap().items_center().gap_2();
-                for mode in llm::ConfidenceMode::ALL {
-                    let mode_key = match mode {
-                        llm::ConfidenceMode::Conservative => "conservative",
-                        llm::ConfidenceMode::Balanced => "balanced",
-                        llm::ConfidenceMode::High => "high",
-                    };
-                    confidence_row = confidence_row.child(ui_button(
-                        format!("prompt-confidence-{}-{}", direction.key(), mode_key),
-                        mode.title(),
-                        config.confidence_mode == mode,
-                        self.busy,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.prompts.config_mut(direction).confidence_mode = mode;
-                            cx.notify();
-                        }),
-                    ));
-                }
-                let preview = self.prompts.rules_prompt(direction);
-                block = block.child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .p_3()
-                        .pt_0()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(t.text_muted))
-                                        .child("Запас на неопределённость"),
-                                )
-                                .child(buffer_controls)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(180.0))
-                                        .text_xs()
-                                        .text_color(rgb(t.text_muted))
-                                        .child("Если деталей в ТЗ не хватает, запас добавляется в часы, а не в риски."),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(t.text_muted))
-                                        .child("Риски в ТЗ"),
-                                )
-                                .child(risk_row),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(t.text_muted))
-                                        .child("Диапазон уверенности"),
-                                )
-                                .child(confidence_row),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(t.text_muted))
-                                        .child("Правила, которые получит оценка"),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .p_3()
-                                        .rounded(px(RADIUS_ROW))
-                                        .bg(rgb(t.bg_input))
-                                        .border_1()
-                                        .border_color(rgb(t.border_base))
-                                        .font_family(theme::FONT_MONO)
-                                        .text_xs()
-                                        .text_color(rgb(t.text_muted))
-                                        .whitespace_normal()
-                                        .child(preview),
-                                ),
-                        ),
-                );
-            }
-            card = card.child(block);
-        }
-        card.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_end()
-                .gap_3()
-                .child(div().flex_none().child(ui_button(
-                    "prompts-save",
-                    "Сохранить настройки промптов",
-                    true,
-                    self.busy,
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.save_prompts(cx)),
-                ))),
-        )
-    }
-
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = page_column("Настройки", "Подключение и параметры анализа");
         let mut providers = div().flex().flex_wrap().gap_3();
@@ -4300,7 +3936,6 @@ impl TseckApp {
                     .rounded(px(RADIUS_PANEL))
                     .child(body),
             )
-            .child(self.render_prompts_section(cx))
     }
 }
 

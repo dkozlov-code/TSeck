@@ -4,10 +4,8 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::document::ParsedDocument;
-use crate::llm::PromptSettings;
 use crate::model::{
-    AnalysisReport, ConnectorSettings, Direction, DocumentInfo, DocumentRecord, LlmProvider,
-    TeamMember,
+    AnalysisReport, ConnectorSettings, DocumentInfo, DocumentRecord, LlmProvider, TeamMember,
 };
 use crate::theme::ThemeId;
 
@@ -39,6 +37,7 @@ CREATE TABLE IF NOT EXISTS analyses (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_analyses_document ON analyses(document_id, id DESC);
+DELETE FROM settings WHERE key = 'prompt_settings' OR substr(key, 1, 7) = 'prompt_';
 "#;
 
 /// SQLite-backed local storage. Connections are opened per operation so the
@@ -221,41 +220,6 @@ impl Store {
                 params![key, value],
             )
             .map_err(db_error)?;
-        }
-        tx.commit().map_err(db_error)
-    }
-
-    pub fn load_prompt_settings(&self) -> Result<PromptSettings, String> {
-        let conn = self.connect()?;
-        let value: Option<String> = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'prompt_settings'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        Ok(value
-            .and_then(|json| serde_json::from_str::<PromptSettings>(&json).ok())
-            .unwrap_or_default())
-    }
-
-    pub fn save_prompt_settings(&self, prompts: &PromptSettings) -> Result<(), String> {
-        prompts.validate()?;
-        let json = serde_json::to_string(prompts)
-            .map_err(|error| format!("не удалось сохранить настройки промптов: {error}"))?;
-        let mut conn = self.connect()?;
-        let tx = conn.transaction().map_err(db_error)?;
-        tx.execute(
-            "INSERT INTO settings (key, value) VALUES ('prompt_settings', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![json],
-        )
-        .map_err(db_error)?;
-        for direction in Direction::ALL {
-            let legacy_key = format!("prompt_{}", direction.key());
-            tx.execute("DELETE FROM settings WHERE key = ?1", params![legacy_key])
-                .map_err(db_error)?;
         }
         tx.commit().map_err(db_error)
     }

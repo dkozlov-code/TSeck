@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::db::now_iso;
 use crate::document::{Requirement, extract_requirements, make_citation, truncate_chars};
-use crate::llm::{LlmConnector, PromptSettings, build_connector, extract_json_object};
+use crate::llm::{LlmConnector, build_connector, direction_system_prompt, extract_json_object};
 use crate::model::{
     AnalysisReport, Citation, ConnectorSettings, Direction, DirectionEstimate, DocumentRecord,
     MismatchItem, RequirementEstimate, RiskItem, RiskSeverity, TeamMember,
@@ -44,34 +44,9 @@ pub fn analyze_with_progress(
     settings: &ConnectorSettings,
     progress: impl Fn(AnalysisProgress) + Send,
 ) -> Result<AnalysisReport, String> {
-    analyze_with_prompts(
-        document,
-        members,
-        settings,
-        &PromptSettings::default(),
-        progress,
-    )
-}
-
-/// Run the configured LLM analysis with user-editable direction prompts.
-pub fn analyze_with_prompts(
-    document: &DocumentRecord,
-    members: &[TeamMember],
-    settings: &ConnectorSettings,
-    prompts: &PromptSettings,
-    progress: impl Fn(AnalysisProgress) + Send,
-) -> Result<AnalysisReport, String> {
-    prompts.validate()?;
     let connector = build_connector(settings)?;
     let model = settings.active_model();
-    analyze_connector_with_progress(
-        document,
-        members,
-        connector.as_ref(),
-        &model,
-        prompts,
-        &progress,
-    )
+    analyze_connector_with_progress(document, members, connector.as_ref(), &model, &progress)
 }
 
 /// Analysis with an explicitly supplied connector (used by tests and callers
@@ -81,14 +56,7 @@ pub fn analyze_with_connector(
     members: &[TeamMember],
     connector: &dyn LlmConnector,
 ) -> Result<AnalysisReport, String> {
-    analyze_connector_with_progress(
-        document,
-        members,
-        connector,
-        connector.name(),
-        &PromptSettings::default(),
-        &|_| {},
-    )
+    analyze_connector_with_progress(document, members, connector, connector.name(), &|_| {})
 }
 
 fn analyze_connector_with_progress(
@@ -96,7 +64,6 @@ fn analyze_connector_with_progress(
     members: &[TeamMember],
     connector: &dyn LlmConnector,
     model_label: &str,
-    prompts: &PromptSettings,
     progress: &dyn Fn(AnalysisProgress),
 ) -> Result<AnalysisReport, String> {
     let candidates = extract_requirements(document);
@@ -182,7 +149,7 @@ fn analyze_connector_with_progress(
         let user_prompt =
             build_direction_user_prompt(document, direction, members, &candidates, &relevant);
         let raw = connector
-            .complete(&prompts.system_prompt(direction), &user_prompt)
+            .complete(&direction_system_prompt(direction), &user_prompt)
             .map_err(|error| format!("Направление «{}»: {error}", direction.title()))?;
         let answer = parse_direction_answer(&raw).map_err(|error| {
             format!(
@@ -737,54 +704,6 @@ mod tests {
     }
 
     #[test]
-    fn custom_direction_prompt_is_passed_to_connector() {
-        struct Capture {
-            systems: Mutex<Vec<String>>,
-        }
-        impl LlmConnector for Capture {
-            fn name(&self) -> &'static str {
-                "Capture LLM"
-            }
-            fn complete(&self, system: &str, user: &str) -> Result<String, String> {
-                self.systems.lock().unwrap().push(system.to_string());
-                let block_id = user
-                    .split("block_id=")
-                    .nth(1)
-                    .and_then(|rest| rest.split(' ').next())
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(0);
-                Ok(format!(
-                    r#"{{"hours": 8, "confidence": 0.8, "estimates": [{{"block_id": {block_id}, "hours": 8, "confidence": 0.8}}], "mismatches": [], "risks": []}}"#
-                ))
-            }
-        }
-        let mut prompts = PromptSettings::default();
-        prompts.config_mut(Direction::Backend).buffer_percent = 35;
-        let capture = Capture {
-            systems: Mutex::new(Vec::new()),
-        };
-        let report = analyze_connector_with_progress(
-            &document(),
-            &members(),
-            &capture,
-            "capture-model",
-            &prompts,
-            &|_| {},
-        )
-        .expect("analysis");
-        assert!(report.used_llm);
-        let systems = capture.systems.lock().unwrap();
-        assert!(systems.iter().any(|system| {
-            system == &prompts.system_prompt(Direction::Backend) && system.contains("запас 35%")
-        }));
-        assert!(systems.iter().any(|system| {
-            Direction::ALL
-                .into_iter()
-                .any(|direction| system == &crate::llm::direction_system_prompt(direction))
-        }));
-    }
-
-    #[test]
     fn refresh_metrics_keeps_probability_realistic_with_many_risks() {
         let mock = MockConnector::new();
         let mut report = analyze_with_connector(&document(), &members(), &mock).expect("analysis");
@@ -919,7 +838,6 @@ mod tests {
             &members(),
             &mock,
             "mock-model",
-            &PromptSettings::default(),
             &move |progress: AnalysisProgress| {
                 collected.lock().unwrap().push(progress);
             },

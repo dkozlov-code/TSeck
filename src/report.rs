@@ -164,7 +164,8 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     out.push_str("]\n");
 
     // Feature list grouped by direction: every model-estimated feature with
-    // approximate hours, confidence and citation anchor.
+    // approximate hours and confidence. The feature text itself is the excerpt
+    // from the specification; line references are intentionally omitted in PDF.
     if !report.requirements.is_empty() {
         section_title(&mut out, "Список фич и оценка времени");
         for direction in Direction::ALL {
@@ -188,18 +189,17 @@ pub fn render_typst(report: &AnalysisReport) -> String {
                 dir_hours
             ));
             out.push_str(
-                "#table(columns: (1fr, 1.5cm, 1.25cm, 3.2cm), inset: 4pt, stroke: 0.35pt + hairline,\n\
+                "#table(columns: (1fr, 1.5cm, 1.25cm), inset: 4pt, stroke: 0.35pt + hairline,\n\
                  table.header([#text(size: 7pt, fill: muted)[Фича]], [#text(size: 7pt, fill: muted)[Часы]], \
-                 [#text(size: 7pt, fill: muted)[Увер.]], [#text(size: 7pt, fill: muted)[Источник]]),\n",
+                 [#text(size: 7pt, fill: muted)[Увер.]]),\n",
             );
             for requirement in items.iter().take(60) {
                 out.push_str(&format!(
-                    "[#text(size: 7.5pt)[{} \\ #text(size: 7pt, fill: muted)[{}]]], [{:.1}], [{:.0}%], [{}],\n",
+                    "[#text(size: 7.5pt)[{} \\ #text(size: 7pt, fill: muted)[{}]]], [{:.1}], [{:.0}%],\n",
                     escape(&truncate_chars(&requirement.text, 180)),
                     escape(&requirement.id),
                     requirement.hours,
                     requirement.confidence * 100.0,
-                    escape(&requirement.citation.anchor_label())
                 ));
             }
             out.push_str(")\n#v(6pt)\n");
@@ -258,8 +258,8 @@ pub fn render_typst(report: &AnalysisReport) -> String {
     section_title(&mut out, "Методика и ограничения");
     out.push_str(&format!(
         "Оценка часов по направлениям, список работ, риски и несоответствия подготовлены по тексту \
-         технического задания и профилю команды. Каждая оценка и каждый риск привязаны к цитате \
-         с номером строки и, для PDF, страницы.\n\
+         технического задания и профилю команды. Каждая оценка и каждый риск сопровождаются \
+         выдержкой из текста ТЗ.\n\
          #v(4pt)\n\
          Покрытие требований: {:.0}% · уверенность оценки: {:.0}% · вероятность выполнения: {:.0}%.\n",
         report.coverage * 100.0,
@@ -288,9 +288,8 @@ fn citations_markup(citations: &[Citation]) -> String {
     let mut out = String::from("#v(4pt)\n");
     for citation in citations.iter().take(4) {
         out.push_str(&format!(
-            "#text(size: 7.5pt, fill: muted)[«{}» — {}]\n",
-            escape(&truncate_chars(&citation.quote, 180)),
-            escape(&citation.anchor_label())
+            "#text(size: 7.5pt, fill: muted)[«{}»]\n",
+            escape(&truncate_chars(&citation.quote, 180))
         ));
     }
     out
@@ -399,6 +398,11 @@ mod tests {
         assert!(source.contains("Риски и противоречия"));
         assert!(source.contains("Несоответствия профилю команды"));
         assert!(source.contains("Список фич и оценка времени"));
+        assert!(!source.contains("Источник"));
+        assert!(!source.contains("с номером строки"));
+        assert!(!source.contains("строки "));
+        assert!(source.contains("«"));
+        assert!(source.contains("Система должна"));
         assert!(source.contains("ТЗ \\[пилот\\] \\#1.txt"));
         assert!(source.contains("OpenMono"));
         assert!(source.contains("#ffffff"));
