@@ -163,7 +163,7 @@ Workflows: [`ci.yml`](.github/workflows/ci.yml) (ветки и PR) и [`release.
 **Push в любую ветку кроме `main` и pull request — `CI`:**
 
 1. `version` — dev-версия `X.Y.Z-dev.<run>.<sha>`.
-2. `test` — `fmt`, `clippy`, 42 теста в Docker (36 unit + 3 CLI + 3 интеграционных), включая Docling, SQLite, LLM-моки, мини-RAG, темы и Typst PDF. При наличии опубликованного образа `ghcr.io/<owner>/tseck-builder:rust-1.100.1-amd64-test` тест идёт на нём (зависимости уже скомпилированы), иначе автоматически откатывается на обычный Dockerfile.
+2. `test` — `fmt`, `clippy`, 43 теста в Docker (37 unit + 3 CLI + 3 интеграционных), включая Docling, SQLite, LLM-моки, мини-RAG, темы и Typst PDF. При наличии опубликованного образа `ghcr.io/<owner>/tseck-builder:rust-1.100.1-amd64-test` тест идёт на нём (зависимости уже скомпилированы), иначе автоматически откатывается на обычный Dockerfile.
 3. `build` — матрица:
    - `linux-x86_64` — Docker на `ubuntu-latest`;
    - `linux-aarch64` — Docker на нативном ARM64-раннере **`ubuntu-24.04-arm`** (без QEMU — сборка вместо 20+ минут занимает единицы минут);

@@ -45,7 +45,8 @@ pub fn analyze_with_progress(
     progress: impl Fn(AnalysisProgress) + Send,
 ) -> Result<AnalysisReport, String> {
     let connector = build_connector(settings)?;
-    analyze_connector_with_progress(document, members, connector.as_ref(), &progress)
+    let model = settings.active_model();
+    analyze_connector_with_progress(document, members, connector.as_ref(), &model, &progress)
 }
 
 /// Analysis with an explicitly supplied connector (used by tests and callers
@@ -55,13 +56,14 @@ pub fn analyze_with_connector(
     members: &[TeamMember],
     connector: &dyn LlmConnector,
 ) -> Result<AnalysisReport, String> {
-    analyze_connector_with_progress(document, members, connector, &|_| {})
+    analyze_connector_with_progress(document, members, connector, connector.name(), &|_| {})
 }
 
 fn analyze_connector_with_progress(
     document: &DocumentRecord,
     members: &[TeamMember],
     connector: &dyn LlmConnector,
+    model_label: &str,
     progress: &dyn Fn(AnalysisProgress),
 ) -> Result<AnalysisReport, String> {
     let candidates = extract_requirements(document);
@@ -140,7 +142,7 @@ fn analyze_connector_with_progress(
             current: current_step,
             total: total_steps,
             title: steps[current_step - 1].clone(),
-            detail: "Оцениваю работы, часы, риски и несоответствия".to_string(),
+            detail: format!("{model_label} оценивает работы, часы, риски и несоответствия"),
             steps: steps.clone(),
         });
 
@@ -835,6 +837,7 @@ mod tests {
             &document(),
             &members(),
             &mock,
+            "mock-model",
             &move |progress: AnalysisProgress| {
                 collected.lock().unwrap().push(progress);
             },

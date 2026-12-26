@@ -268,7 +268,7 @@ fn one_dark_pro() -> Theme {
         bg_layer_01: 0x2c313a, bg_layer_02: 0x333842,
         bg_layer_03: 0x3e4451, bg_input: 0x1e2227,
         border_base: 0x3b4048, border_muted: 0x30353d, border_strong: 0x4b5263,
-        text_base: 0xd7dae0, text_muted: 0xabb2bf, text_faint: 0x5c6370,
+        text_base: 0xd7dae0, text_muted: 0xabb2bf, text_faint: 0x9ba2ae,
         accent: 0x528bff, accent_hover: 0x4a7ee8,
         text_accent: 0x61afef, on_accent: 0xffffff,
         blue: 0x61afef, green: 0x98c379, red: 0xe06c75, yellow: 0xe5c07b,
@@ -284,7 +284,7 @@ fn tokyo_night() -> Theme {
         bg_layer_01: 0x1f2335, bg_layer_02: 0x24283b,
         bg_layer_03: 0x2f3549, bg_input: 0x15161e,
         border_base: 0x2c3249, border_muted: 0x23283c, border_strong: 0x3b4261,
-        text_base: 0xc0caf5, text_muted: 0xa9b1d6, text_faint: 0x69729b,
+        text_base: 0xc0caf5, text_muted: 0xa9b1d6, text_faint: 0x8a90af,
         accent: 0x7aa2f7, accent_hover: 0x6b93e8,
         text_accent: 0x7aa2f7, on_accent: 0x16161e,
         blue: 0x7aa2f7, green: 0x9ece6a, red: 0xf7768e, yellow: 0xe0af68,
@@ -300,7 +300,7 @@ fn catppuccin_mocha() -> Theme {
         bg_layer_01: 0x262838, bg_layer_02: 0x313244,
         bg_layer_03: 0x45475a, bg_input: 0x11111b,
         border_base: 0x383b52, border_muted: 0x2a2c3f, border_strong: 0x4a4f68,
-        text_base: 0xcdd6f4, text_muted: 0xbac2de, text_faint: 0x7f849c,
+        text_base: 0xcdd6f4, text_muted: 0xbac2de, text_faint: 0x989eb7,
         accent: 0x89b4fa, accent_hover: 0x74a0ef,
         text_accent: 0x89b4fa, on_accent: 0x11111b,
         blue: 0x89b4fa, green: 0xa6e3a1, red: 0xf38ba8, yellow: 0xf9e2af,
@@ -316,7 +316,7 @@ fn nord() -> Theme {
         bg_layer_01: 0x3b4252, bg_layer_02: 0x434c5e,
         bg_layer_03: 0x4c566a, bg_input: 0x242933,
         border_base: 0x434c5e, border_muted: 0x3a4150, border_strong: 0x5b667a,
-        text_base: 0xeceff4, text_muted: 0xd8dee9, text_faint: 0x8b98af,
+        text_base: 0xeceff4, text_muted: 0xd8dee9, text_faint: 0xb6bcc7,
         accent: 0x88c0d0, accent_hover: 0x76adbd,
         text_accent: 0x88c0d0, on_accent: 0x1b222b,
         blue: 0x81a1c1, green: 0xa3be8c, red: 0xd07780, yellow: 0xebcb8b,
@@ -332,7 +332,7 @@ fn gruvbox_dark() -> Theme {
         bg_layer_01: 0x32302f, bg_layer_02: 0x3c3836,
         bg_layer_03: 0x504945, bg_input: 0x1d2021,
         border_base: 0x504945, border_muted: 0x3c3836, border_strong: 0x665c54,
-        text_base: 0xfbf1c7, text_muted: 0xd5c4a1, text_faint: 0x9c9482,
+        text_base: 0xfbf1c7, text_muted: 0xd5c4a1, text_faint: 0xafa286,
         accent: 0xfabd2f, accent_hover: 0xe8ad28,
         text_accent: 0xfabd2f, on_accent: 0x282828,
         blue: 0x83a598, green: 0xb8bb26, red: 0xfb4934, yellow: 0xfabd2f,
@@ -348,7 +348,7 @@ fn github_light() -> Theme {
         bg_layer_01: 0xf6f8fa, bg_layer_02: 0xeef1f4,
         bg_layer_03: 0xe1e6eb, bg_input: 0xffffff,
         border_base: 0xd1d9e0, border_muted: 0xe1e6eb, border_strong: 0xafb8c1,
-        text_base: 0x1f2328, text_muted: 0x59636e, text_faint: 0x6e7781,
+        text_base: 0x1f2328, text_muted: 0x59636e, text_faint: 0x616b75,
         accent: 0x0969da, accent_hover: 0x0550ae,
         text_accent: 0x0969da, on_accent: 0xffffff,
         blue: 0x0969da, green: 0x1a7f37, red: 0xcf222e, yellow: 0x9a6700,
@@ -364,7 +364,7 @@ fn catppuccin_latte() -> Theme {
         bg_layer_01: 0xffffff, bg_layer_02: 0xdce0e8,
         bg_layer_03: 0xccd0da, bg_input: 0xffffff,
         border_base: 0xbcc0cc, border_muted: 0xd0d4de, border_strong: 0x9ca0b0,
-        text_base: 0x4c4f69, text_muted: 0x5c5f77, text_faint: 0x6c6f85,
+        text_base: 0x4c4f69, text_muted: 0x565970, text_faint: 0x5f6279,
         accent: 0x1e66f5, accent_hover: 0x1a5bdd,
         text_accent: 0x1e66f5, on_accent: 0xffffff,
         blue: 0x1e66f5, green: 0x40a02b, red: 0xd20f39, yellow: 0xdf8e1d,
@@ -380,7 +380,7 @@ fn solarized_light() -> Theme {
         bg_layer_01: 0xf7f1de, bg_layer_02: 0xeee8d5,
         bg_layer_03: 0xe4ddc8, bg_input: 0xfffaf0,
         border_base: 0xd8d0b9, border_muted: 0xe6dfc9, border_strong: 0xc0b79d,
-        text_base: 0x073642, text_muted: 0x586e75, text_faint: 0x748889,
+        text_base: 0x073642, text_muted: 0x4f656b, text_faint: 0x556a70,
         accent: 0x268bd2, accent_hover: 0x1f78b8,
         text_accent: 0x1c7ac0, on_accent: 0xffffff,
         blue: 0x268bd2, green: 0x859900, red: 0xdc322f, yellow: 0xb58900,
@@ -434,6 +434,39 @@ mod tests {
             .collect();
         for (index, color) in colors.iter().enumerate() {
             assert!(!colors[..index].contains(color));
+        }
+    }
+
+    #[test]
+    fn secondary_text_is_readable_on_all_surfaces() {
+        let luminance = |value: u32| {
+            let channel = |shift: u32| {
+                let raw = ((value >> shift) & 0xff) as f32 / 255.0;
+                if raw <= 0.04045 {
+                    raw / 12.92
+                } else {
+                    ((raw + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        let contrast = |a: u32, b: u32| {
+            let (l1, l2) = {
+                let (l1, l2) = (luminance(a), luminance(b));
+                if l1 >= l2 { (l1, l2) } else { (l2, l1) }
+            };
+            (l1 + 0.05) / (l2 + 0.05)
+        };
+        for id in ThemeId::ALL {
+            let theme = id.theme();
+            for surface in [theme.bg_base, theme.bg_layer_01, theme.bg_layer_02] {
+                let ratio = contrast(theme.text_faint, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: text_faint contrast {ratio:.2} is too low",
+                    theme.name
+                );
+            }
         }
     }
 

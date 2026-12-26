@@ -635,17 +635,8 @@ impl TseckApp {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .gap_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(180.0))
-                        .whitespace_normal()
-                        .text_xs()
-                        .text_color(rgb(t.text_faint))
-                        .child("Документы, профиль и настройки остаются на этом устройстве."),
-                )
                 .child(div().flex_none().child(ui_button(
                     "onboarding-continue",
                     "Начать работу",
@@ -2521,21 +2512,10 @@ impl TseckApp {
                     .text_color(rgb(t.text_muted))
                     .child(report.summary.clone()),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .whitespace_normal()
-                    .text_xs()
-                    .text_color(rgb(t.text_faint))
-                    .child("Вероятность учитывает полноту оценки, уверенность и выявленные риски. Оценка носит рекомендательный характер и не заменяет договорную экспертизу."),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(t.text_faint))
-                    .child(format!("Оценка от {}", document_date_label(&report.generated_at))),
-            );
+            .child(div().text_xs().text_color(rgb(t.text_faint)).child(format!(
+                "Оценка от {}",
+                document_date_label(&report.generated_at)
+            )));
 
         let details = div()
             .w_full()
@@ -2699,9 +2679,7 @@ impl TseckApp {
                                 .whitespace_normal()
                                 .text_sm()
                                 .text_color(rgb(theme::active().text_muted))
-                                .child(
-                                    "Файл остаётся на этом устройстве. Поддерживаются PDF, DOCX, Markdown, HTML и обычный текст.",
-                                ),
+                                .child("Поддерживаются PDF, DOCX, Markdown, HTML и обычный текст."),
                         )
                         .child(
                             div()
@@ -2744,15 +2722,13 @@ impl TseckApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("Активный документ: {}", document.name)),
                         )
-                        .child(
-                            div().flex_none().child(ui_button(
-                                "doc-analyze",
-                                "Анализировать",
-                                true,
-                                self.busy,
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
-                            )),
-                        ),
+                        .child(div().flex_none().child(ui_button(
+                            "doc-analyze",
+                            "Анализировать",
+                            true,
+                            self.busy,
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.start_analysis(cx)),
+                        ))),
                 )
                 .child(self.render_document_preview(document, cx))
         } else {
@@ -3160,20 +3136,11 @@ impl TseckApp {
             .flex()
             .flex_wrap()
             .items_center()
-            .justify_between()
+            .justify_end()
             .gap_3()
             .p_4()
             .border_t_1()
             .border_color(rgb(t.border_base))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(180.0))
-                    .whitespace_normal()
-                    .text_xs()
-                    .text_color(rgb(t.text_faint))
-                    .child("Отчёт оформлен в светлой теме для печати. При сохранении откроется окно выбора папки."),
-            )
             .child(
                 div()
                     .flex()
@@ -3620,9 +3587,7 @@ impl TseckApp {
                     div()
                         .text_xs()
                         .text_color(rgb(theme::active().text_faint))
-                        .child(
-                            "Enter — задать вопрос. Ответ строится только по выбранному документу.",
-                        ),
+                        .child("Enter — задать вопрос."),
                 ),
         )
         .child(
@@ -3920,7 +3885,7 @@ impl TseckApp {
                         div()
                             .text_xs()
                             .text_color(rgb(t.text_muted))
-                            .child("Тема применяется сразу и сохраняется на этом устройстве"),
+                            .child("Тема применяется сразу"),
                     ),
             )
             .child(cards)
@@ -3970,13 +3935,6 @@ impl TseckApp {
                     .border_color(rgb(theme::active().border_base))
                     .rounded(px(RADIUS_PANEL))
                     .child(body),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .whitespace_normal()
-                    .text_color(rgb(theme::active().text_muted))
-                    .child("Ключи и настройки хранятся только на этом устройстве и не попадают в отчёт."),
             )
     }
 }
@@ -4217,11 +4175,11 @@ fn provider_form(
                         .child(ui_field(
                             cx,
                             FieldId::OpenAiKey,
-                            "Ключ доступа (необязательно для локального сервиса)",
+                            "Ключ доступа (необязательно)",
                             &settings.openai_api_key,
                             "sk-…",
                             focused == Some(FieldId::OpenAiKey),
-                            Some("Если поле пустое, ключ берётся из системных настроек. Ключ хранится только на этом устройстве."),
+                            Some("Если поле пустое, ключ берётся из системных настроек."),
                         )),
                 );
         }
