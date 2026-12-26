@@ -501,8 +501,7 @@ pub struct UsageStats {
     pub reasoning_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
-    pub cost_usd: f64,
-    /// Whether token/cost numbers were actually provided by the CLI.
+    /// Whether token numbers were actually provided by the CLI.
     #[serde(default)]
     pub available: bool,
 }
@@ -523,7 +522,6 @@ impl UsageStats {
         self.reasoning_tokens += other.reasoning_tokens;
         self.cache_read_tokens += other.cache_read_tokens;
         self.cache_write_tokens += other.cache_write_tokens;
-        self.cost_usd += other.cost_usd;
         self.available |= other.available;
     }
 }

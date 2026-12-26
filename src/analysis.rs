@@ -1288,7 +1288,6 @@ mod tests {
                     reasoning_tokens: 5,
                     cache_read_tokens: 10,
                     cache_write_tokens: 2,
-                    cost_usd: 0.01,
                     available: true,
                 }),
             })
@@ -1348,9 +1347,6 @@ mod tests {
         assert_eq!(
             report.usage.total.total_tokens(),
             137 * report.usage.total.requests as u64
-        );
-        assert!(
-            (report.usage.total.cost_usd - 0.01 * report.usage.total.requests as f64).abs() < 1e-9
         );
         assert!(
             report

@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use crate::document::{make_citation, truncate_chars};
 use crate::llm::{LlmConnector, build_connector, extract_json_object};
-use crate::model::{Block, BlockKind, Citation, ConnectorSettings, DocumentRecord};
+use crate::model::{AnalysisReport, Block, BlockKind, Citation, ConnectorSettings, DocumentRecord};
 
 const MAX_CHUNK_CHARS: usize = 700;
 const TOP_K: usize = 5;
@@ -435,6 +435,221 @@ pub fn ask(
     })
 }
 
+/// Result of a streamed chat answer with source excerpts from the document.
+#[derive(Debug, Clone)]
+pub struct ChatStreamResult {
+    pub answer: String,
+    pub citations: Vec<Citation>,
+}
+
+fn push_budget(out: &mut String, line: &str, limit: usize) -> bool {
+    if out.chars().count() + line.chars().count() > limit {
+        return false;
+    }
+    out.push_str(line);
+    true
+}
+
+fn format_analysis_context(report: &AnalysisReport) -> String {
+    const LIMIT: usize = 18_000;
+    let mut out = String::new();
+    push_budget(&mut out, "Результаты выполненного анализа:\n", LIMIT);
+    push_budget(&mut out, &format!("Сводка: {}\n", report.summary), LIMIT);
+    if !report.scope_sections.is_empty() {
+        push_budget(
+            &mut out,
+            &format!("Разделы анализа: {}\n", report.scope_sections.join(", ")),
+            LIMIT,
+        );
+    }
+    push_budget(&mut out, "Оценка по направлениям:\n", LIMIT);
+    for direction in &report.directions {
+        push_budget(
+            &mut out,
+            &format!(
+                "- {}: {:.1} ч, уверенность {:.0}%, фич {}. {}\n",
+                direction.direction.title(),
+                direction.hours,
+                direction.confidence * 100.0,
+                direction.requirement_count,
+                truncate_chars(&direction.rationale, 240)
+            ),
+            LIMIT,
+        );
+    }
+    if !report.requirements.is_empty() {
+        push_budget(&mut out, "Список фич и оценок:\n", LIMIT);
+        for feature in report.requirements.iter().take(100) {
+            let line = format!(
+                "- [{}] {} — {:.1} ч, уверенность {:.0}%: {}\n",
+                feature.id,
+                feature.direction.title(),
+                feature.hours,
+                feature.confidence * 100.0,
+                truncate_chars(&feature.text.replace('\n', " "), 180)
+            );
+            if !push_budget(&mut out, &line, LIMIT) {
+                break;
+            }
+        }
+    }
+    if !report.risks.is_empty() {
+        push_budget(&mut out, "Риски и допущения:\n", LIMIT);
+        for risk in report.risks.iter().take(30) {
+            let line = format!(
+                "- [{}] {}: {}\n",
+                risk.severity.title(),
+                risk.title,
+                truncate_chars(&risk.detail.replace('\n', " "), 220)
+            );
+            if !push_budget(&mut out, &line, LIMIT) {
+                break;
+            }
+        }
+    }
+    if !report.mismatches.is_empty() {
+        push_budget(&mut out, "Несоответствия профилю команды:\n", LIMIT);
+        for mismatch in report.mismatches.iter().take(20) {
+            let line = format!(
+                "- {}: {}\n",
+                mismatch.title,
+                truncate_chars(&mismatch.detail.replace('\n', " "), 200)
+            );
+            if !push_budget(&mut out, &line, LIMIT) {
+                break;
+            }
+        }
+    }
+    push_budget(
+        &mut out,
+        &format!(
+            "Статистика анализа: запросов {}, токенов {}.\n",
+            report.usage.total.requests,
+            report.usage.total.total_tokens()
+        ),
+        LIMIT,
+    );
+    out
+}
+
+fn format_chat_history(history: &[(bool, String)]) -> String {
+    let start = history.len().saturating_sub(8);
+    let mut out = String::new();
+    for (from_user, text) in &history[start..] {
+        let role = if *from_user {
+            "Пользователь"
+        } else {
+            "Ассистент"
+        };
+        out.push_str(&format!("{}: {}\n", role, truncate_chars(text.trim(), 900)));
+    }
+    out
+}
+
+/// Stream a natural-language answer using the document, retrieved fragments,
+/// previous chat turns and the completed analysis as context.
+pub fn stream_chat(
+    document: &DocumentRecord,
+    report: Option<&AnalysisReport>,
+    history: &[(bool, String)],
+    question: &str,
+    settings: &ConnectorSettings,
+    on_status: &mut dyn FnMut(&str),
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ChatStreamResult, String> {
+    let connector = build_connector(settings)?;
+    stream_chat_with_connector(
+        document,
+        report,
+        history,
+        question,
+        connector.as_ref(),
+        on_status,
+        on_delta,
+    )
+}
+
+pub fn stream_chat_with_connector(
+    document: &DocumentRecord,
+    report: Option<&AnalysisReport>,
+    history: &[(bool, String)],
+    question: &str,
+    connector: &dyn LlmConnector,
+    on_status: &mut dyn FnMut(&str),
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ChatStreamResult, String> {
+    on_status("Ищет ответы в ТЗ…");
+    let question = question.trim();
+    let index = RagIndex::build(document);
+    let hits = index.retrieve(question, 7);
+    let mut citations: Vec<Citation> = Vec::new();
+    for (_, chunk) in &hits {
+        if citations
+            .iter()
+            .any(|citation| citation.block_id == chunk.block_id)
+        {
+            continue;
+        }
+        citations.push(chunk.citation.clone());
+        if citations.len() >= 4 {
+            break;
+        }
+    }
+    let analysis_context = report.map(format_analysis_context).unwrap_or_default();
+    if hits.is_empty() && analysis_context.is_empty() {
+        let answer = "В разобранном ТЗ не найдено фрагментов, относящихся к этому вопросу, и анализ ещё не выполнен.".to_string();
+        on_status("Печатает ответ…");
+        stream_text_chunks(&answer, on_delta);
+        return Ok(ChatStreamResult { answer, citations });
+    }
+    let mut fragments = String::new();
+    for (rank, (score, chunk)) in hits.iter().take(6).enumerate() {
+        fragments.push_str(&format!(
+            "[Фрагмент {} | {} | релевантность {:.2} | {}]\n{}\n\n",
+            rank + 1,
+            chunk.heading,
+            score,
+            chunk.citation.anchor_label(),
+            truncate_chars(&chunk.text, 1100)
+        ));
+    }
+    if fragments.is_empty() {
+        fragments.push_str("Подходящих фрагментов ТЗ не найдено.\n");
+    }
+    let history_text = if history.is_empty() {
+        "История чата пуста.\n".to_string()
+    } else {
+        format_chat_history(history)
+    };
+    let system = "Ты — ассистент по техническому заданию (ТЗ) и результатам его анализа. \
+        Отвечай на русском языке, кратко и по делу, используй только текст ТЗ, результаты \
+        выполненного анализа и историю чата. Если данных недостаточно, честно скажи: \
+        «В ТЗ это не указано». Не выдумывай факты, цифры, сроки и цитаты. Не вызывай инструменты. \
+        Верни обычный текст ответа без JSON и без Markdown-разметки.";
+    let user = format!(
+        "Документ: {}\n\n{}         Фрагменты ТЗ, найденные по вопросу:\n{}\n         История чата:\n{}\n         Вопрос пользователя: {}\n\nОтветь текстом по-русски.",
+        document.name, analysis_context, fragments, history_text, question
+    );
+    on_status("Думает…");
+    let response = connector.complete_with_usage(system, &user)?;
+    let answer = response.text.trim().to_string();
+    if answer.is_empty() {
+        return Err("Сервис вернул пустой ответ".to_string());
+    }
+    on_status("Печатает ответ…");
+    stream_text_chunks(&answer, on_delta);
+    Ok(ChatStreamResult { answer, citations })
+}
+
+fn stream_text_chunks(answer: &str, on_delta: &mut dyn FnMut(&str)) {
+    let chars: Vec<char> = answer.chars().collect();
+    for chunk in chars.chunks(14) {
+        let piece: String = chunk.iter().collect();
+        on_delta(&piece);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn ask_llm(
     connector: &dyn LlmConnector,
     document: &DocumentRecord,
@@ -604,6 +819,51 @@ mod tests {
             blocks: split_markdown(markdown, true),
             created_at: "2026-01-01T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn stream_chat_emits_statuses_and_streams_answer_chunks() {
+        struct ChatMock {
+            seen: std::sync::Mutex<String>,
+        }
+        impl LlmConnector for ChatMock {
+            fn name(&self) -> &'static str {
+                "Chat mock"
+            }
+            fn complete(&self, _system: &str, user: &str) -> Result<String, String> {
+                *self.seen.lock().unwrap() = user.to_string();
+                Ok("Срок первого этапа — 30 дней.".to_string())
+            }
+        }
+        let doc = document();
+        let mock = ChatMock {
+            seen: std::sync::Mutex::new(String::new()),
+        };
+        let mut statuses = Vec::new();
+        let mut streamed = String::new();
+        let history = vec![
+            (true, "Какой срок?".to_string()),
+            (false, "Срок — 30 дней.".to_string()),
+        ];
+        let result = stream_chat_with_connector(
+            &doc,
+            None,
+            &history,
+            "Уточни срок первого этапа",
+            &mock,
+            &mut |status| statuses.push(status.to_string()),
+            &mut |delta| streamed.push_str(delta),
+        )
+        .expect("chat");
+        assert_eq!(result.answer, "Срок первого этапа — 30 дней.");
+        assert_eq!(streamed, result.answer);
+        assert!(statuses.iter().any(|status| status == "Ищет ответы в ТЗ…"));
+        assert!(statuses.iter().any(|status| status == "Думает…"));
+        assert!(statuses.iter().any(|status| status == "Печатает ответ…"));
+        let seen = mock.seen.lock().unwrap();
+        assert!(seen.contains("История чата"));
+        assert!(seen.contains("Уточни срок первого этапа"));
+        assert!(seen.contains("Фрагменты ТЗ"));
     }
 
     #[test]

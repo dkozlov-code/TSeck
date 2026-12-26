@@ -532,9 +532,6 @@ fn parse_opencode_json_output(output: &str) -> LlmResponse {
                     available: true,
                     ..UsageStats::default()
                 };
-                if let Some(cost) = part.get("cost").and_then(Value::as_f64) {
-                    step.cost_usd = cost;
-                }
                 if let Some(tokens) = part.get("tokens") {
                     step.input_tokens = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
                     step.output_tokens = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
@@ -804,7 +801,6 @@ mod tests {
         assert_eq!(usage.reasoning_tokens, 5);
         assert_eq!(usage.cache_read_tokens, 50);
         assert_eq!(usage.cache_write_tokens, 10);
-        assert!((usage.cost_usd - 0.0125).abs() < 1e-9);
         assert!(usage.available);
     }
 

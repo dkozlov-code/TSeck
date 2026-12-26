@@ -22,7 +22,7 @@ use crate::model::{
     AnalysisReport, AnalysisUsage, Citation, ConnectorSettings, Direction, DocumentInfo,
     DocumentRecord, LlmProvider, MismatchItem, RiskItem, RiskSeverity, TeamMember, UsageStats,
 };
-use crate::rag::{self, RagAnswer};
+use crate::rag;
 use crate::report;
 use crate::theme;
 
@@ -45,7 +45,6 @@ actions!(
         ToggleSidebar,
         ShowDashboard,
         ShowDocuments,
-        ShowQa,
         ShowTeam,
         ShowSettings,
         CopyField,
@@ -61,25 +60,17 @@ actions!(
 enum Tab {
     Dashboard,
     Documents,
-    Qa,
     Team,
     Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
-        Tab::Dashboard,
-        Tab::Documents,
-        Tab::Qa,
-        Tab::Team,
-        Tab::Settings,
-    ];
+    const ALL: [Tab; 4] = [Tab::Dashboard, Tab::Documents, Tab::Team, Tab::Settings];
 
     fn key(self) -> &'static str {
         match self {
             Tab::Dashboard => "tab-dashboard",
             Tab::Documents => "tab-documents",
-            Tab::Qa => "tab-qa",
             Tab::Team => "tab-team",
             Tab::Settings => "tab-settings",
         }
@@ -89,7 +80,6 @@ impl Tab {
         match self {
             Tab::Dashboard => "Дашборд",
             Tab::Documents => "Документы",
-            Tab::Qa => "Вопросы по ТЗ",
             Tab::Team => "Команда",
             Tab::Settings => "Настройки",
         }
@@ -99,7 +89,6 @@ impl Tab {
         match self {
             Tab::Dashboard => "icons/dashboard.svg",
             Tab::Documents => "icons/documents.svg",
-            Tab::Qa => "icons/qa.svg",
             Tab::Team => "icons/team.svg",
             Tab::Settings => "icons/settings.svg",
         }
@@ -133,11 +122,29 @@ impl FieldId {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatRole {
+    User,
+    Assistant,
+}
+
 #[derive(Clone)]
-struct QaEntry {
-    question: String,
-    answer: RagAnswer,
-    document_name: String,
+struct ChatMessage {
+    role: ChatRole,
+    text: String,
+    citations: Vec<Citation>,
+}
+
+#[derive(Clone)]
+struct ChatStreamState {
+    status: String,
+    answer: String,
+}
+
+enum ChatEvent {
+    Status(String),
+    Delta(String),
+    Finished(Result<rag::ChatStreamResult, String>),
 }
 
 #[derive(Clone, Default)]
@@ -177,7 +184,15 @@ struct TseckApp {
     edit_role: String,
     edit_stack: String,
     question_input: String,
-    qa_history: Vec<QaEntry>,
+    chat_open: bool,
+    chat_messages: Vec<ChatMessage>,
+    chat_streaming: Option<ChatStreamState>,
+    chat_scroll: ScrollHandle,
+    chat_width: f32,
+    chat_height: f32,
+    chat_left: f32,
+    chat_top: f32,
+    chat_resize_drag: Option<(f32, f32, f32, f32)>,
     theme: theme::Theme,
     llm_ready: bool,
     sidebar_collapsed: bool,
@@ -267,7 +282,15 @@ impl TseckApp {
             edit_role: String::new(),
             edit_stack: String::new(),
             question_input: String::new(),
-            qa_history: Vec::new(),
+            chat_open: false,
+            chat_messages: Vec::new(),
+            chat_streaming: None,
+            chat_scroll: ScrollHandle::new(),
+            chat_width: 620.0,
+            chat_height: 580.0,
+            chat_left: 560.0,
+            chat_top: 84.0,
+            chat_resize_drag: None,
             theme,
             llm_ready,
             sidebar_collapsed: false,
@@ -329,6 +352,10 @@ impl TseckApp {
             cx.notify();
             return;
         }
+        if key == "escape" && self.chat_open {
+            self.close_chat(cx);
+            return;
+        }
         let Some(field) = self.focused_field else {
             return;
         };
@@ -343,7 +370,7 @@ impl TseckApp {
             return;
         }
         if key == "enter" && field == FieldId::Question {
-            self.ask_question(cx);
+            self.send_chat(cx);
             return;
         }
         if key == "backspace" {
@@ -953,7 +980,8 @@ impl TseckApp {
                 self.document_scroll_drag = None;
                 self.document_viewer = None;
                 self.document_viewer_drag = None;
-                self.qa_history.clear();
+                self.chat_messages.clear();
+                self.chat_streaming = None;
                 self.question_input.clear();
             }
             Ok(None) => self.error = Some("Документ не найден".to_string()),
@@ -982,7 +1010,8 @@ impl TseckApp {
                 self.document_scroll_drag = None;
                 self.document_viewer = None;
                 self.document_viewer_drag = None;
-                self.qa_history.clear();
+                self.chat_messages.clear();
+                self.chat_streaming = None;
                 self.reload_documents();
                 if self.active_document.is_none() {
                     self.active_document = self
@@ -1008,13 +1037,35 @@ impl TseckApp {
         cx.notify();
     }
 
-    fn ask_question(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+    fn open_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_open = true;
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width);
+        let viewport_height = f32::from(viewport.height);
+        self.chat_left = ((viewport_width - self.chat_width) / 2.0).max(24.0);
+        self.chat_top = 84.0_f32.min((viewport_height - self.chat_height - 24.0).max(16.0));
+        self.chat_scroll.scroll_to_bottom();
+        self.focused_field = Some(FieldId::Question);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn close_chat(&mut self, cx: &mut Context<Self>) {
+        self.chat_open = false;
+        if self.focused_field == Some(FieldId::Question) {
+            self.focused_field = None;
+        }
+        self.chat_resize_drag = None;
+        cx.notify();
+    }
+
+    fn send_chat(&mut self, cx: &mut Context<Self>) {
+        if self.chat_streaming.is_some() {
             return;
         }
         let question = self.question_input.trim().to_string();
         if question.is_empty() {
-            self.status = Some("Введите вопрос по разобранному ТЗ".to_string());
+            self.status = Some("Введите вопрос по ТЗ или отчёту".to_string());
             cx.notify();
             return;
         }
@@ -1024,51 +1075,150 @@ impl TseckApp {
             cx.notify();
             return;
         };
+        let report = self.analysis.clone();
+        let history: Vec<(bool, String)> = self
+            .chat_messages
+            .iter()
+            .rev()
+            .take(8)
+            .rev()
+            .map(|message| (message.role == ChatRole::User, message.text.clone()))
+            .collect();
         let settings = self.settings.clone();
-        let document_name = document.name.clone();
-        let name_for_update = document_name.clone();
-        self.busy = true;
+        let document_id = document.id;
+        self.chat_messages.push(ChatMessage {
+            role: ChatRole::User,
+            text: question.clone(),
+            citations: Vec::new(),
+        });
+        self.question_input.clear();
+        self.focused_field = Some(FieldId::Question);
         self.error = None;
-        self.status = Some(format!("Ищу ответ в «{document_name}»…"));
+        self.chat_streaming = Some(ChatStreamState {
+            status: "Ищет ответы в ТЗ…".to_string(),
+            answer: String::new(),
+        });
+        self.chat_scroll.scroll_to_bottom();
         cx.notify();
+
+        let (sender, receiver) = std::sync::mpsc::channel::<ChatEvent>();
+        cx.spawn(async move |_, cx| {
+            let worker = sender.clone();
+            let status_sender = sender.clone();
+            let delta_sender = sender.clone();
+            cx.background_spawn(async move {
+                let result = rag::stream_chat(
+                    &document,
+                    report.as_ref(),
+                    &history,
+                    &question,
+                    &settings,
+                    &mut |status| {
+                        let _ = status_sender.send(ChatEvent::Status(status.to_string()));
+                    },
+                    &mut |delta| {
+                        let _ = delta_sender.send(ChatEvent::Delta(delta.to_string()));
+                    },
+                );
+                let _ = worker.send(ChatEvent::Finished(result));
+            })
+            .await;
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
-            let answer = cx
-                .background_spawn(async move { rag::ask(&document, &question, &settings) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                match answer {
-                    Ok(answer) => {
-                        if this
-                            .active_document
-                            .as_ref()
-                            .is_some_and(|doc| doc.name == name_for_update)
-                        {
-                            this.question_input.clear();
-                            this.focused_field = Some(FieldId::Question);
-                            this.error = None;
-                            this.status = Some("Ответ готов".to_string());
-                            this.qa_history.insert(
-                                0,
-                                QaEntry {
-                                    question: answer.question.clone(),
-                                    answer,
-                                    document_name: name_for_update,
-                                },
-                            );
-                        } else {
-                            this.status = Some(format!(
-                                "Ответ по «{name_for_update}» готов, но открыт другой документ"
-                            ));
+            'outer: loop {
+                let mut finished = false;
+                loop {
+                    match receiver.try_recv() {
+                        Ok(ChatEvent::Status(status)) => {
+                            let _ = this.update(cx, |this, cx| {
+                                if let Some(stream) = this.chat_streaming.as_mut() {
+                                    stream.status = status;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        Ok(ChatEvent::Delta(delta)) => {
+                            let _ = this.update(cx, |this, cx| {
+                                if let Some(stream) = this.chat_streaming.as_mut() {
+                                    stream.answer.push_str(&delta);
+                                }
+                                this.chat_scroll.scroll_to_bottom();
+                                cx.notify();
+                            });
+                        }
+                        Ok(ChatEvent::Finished(result)) => {
+                            let _ = this.update(cx, |this, cx| {
+                                this.chat_streaming = None;
+                                if this
+                                    .active_document
+                                    .as_ref()
+                                    .is_some_and(|document| document.id == document_id)
+                                {
+                                    match result {
+                                        Ok(answer) => {
+                                            this.chat_messages.push(ChatMessage {
+                                                role: ChatRole::Assistant,
+                                                text: answer.answer,
+                                                citations: answer.citations,
+                                            });
+                                            this.status = Some("Ответ готов".to_string());
+                                        }
+                                        Err(error) => {
+                                            this.chat_messages.push(ChatMessage {
+                                                role: ChatRole::Assistant,
+                                                text: format!("Не удалось получить ответ: {error}"),
+                                                citations: Vec::new(),
+                                            });
+                                            this.status = None;
+                                        }
+                                    }
+                                    this.chat_scroll.scroll_to_bottom();
+                                    cx.notify();
+                                }
+                            });
+                            finished = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.chat_streaming.is_some() {
+                                    this.chat_streaming = None;
+                                    if this
+                                        .active_document
+                                        .as_ref()
+                                        .is_some_and(|document| document.id == document_id)
+                                    {
+                                        this.chat_messages.push(ChatMessage {
+                                            role: ChatRole::Assistant,
+                                            text: "Не удалось получить ответ: соединение прервано."
+                                                .to_string(),
+                                            citations: Vec::new(),
+                                        });
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                            finished = true;
+                            break;
                         }
                     }
-                    Err(error) => {
-                        this.error = Some(format!("Не удалось получить ответ: {error}"));
-                        this.status = None;
-                    }
                 }
-                cx.notify();
-            });
+                if finished {
+                    break 'outer;
+                }
+                let stopped = this
+                    .update(cx, |this, _| this.chat_streaming.is_none())
+                    .unwrap_or(true);
+                if stopped {
+                    break 'outer;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(35))
+                    .await;
+            }
         })
         .detach();
     }
@@ -1484,7 +1634,6 @@ impl TseckApp {
             });
             let count = match tab {
                 Tab::Documents => Some(self.documents.len()),
-                Tab::Qa => Some(self.qa_history.len()),
                 Tab::Team => Some(self.members.len()),
                 _ => None,
             };
@@ -1612,7 +1761,6 @@ impl TseckApp {
         let content: gpui::AnyElement = match self.tab {
             Tab::Dashboard => self.render_dashboard(cx).into_any_element(),
             Tab::Documents => self.render_documents(cx).into_any_element(),
-            Tab::Qa => self.render_qa(cx).into_any_element(),
             Tab::Team => self.render_team(cx).into_any_element(),
             Tab::Settings => self.render_settings(cx).into_any_element(),
         };
@@ -1916,6 +2064,13 @@ impl TseckApp {
                 cx.listener(|this, _: &ClickEvent, _, cx| this.export_pdf(cx)),
             ));
         }
+        actions = actions.child(ui_button(
+            "dashboard-chat",
+            "Чат по ТЗ",
+            false,
+            false,
+            cx.listener(|this, _: &ClickEvent, window, cx| this.open_chat(window, cx)),
+        ));
         let header_row = div()
             .w_full()
             .min_w(px(0.0))
@@ -3689,144 +3844,415 @@ impl TseckApp {
             .child(panel)
     }
 
-    fn render_qa(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = page_column(
-            "Вопросы по ТЗ",
-            "Задавайте вопросы по тексту выбранного ТЗ — ответ будет с цитатами",
-        );
-        let Some(document) = &self.active_document else {
-            return page.child(empty_state(
-                "Нет документа для вопросов",
-                "Загрузите ТЗ на вкладке «Документы» и выберите его — затем задавайте вопросы по тексту.",
-            ));
-        };
-        let ask_button = ui_button(
-            "qa-ask",
-            "Спросить",
-            true,
-            self.busy,
-            cx.listener(|this, _: &ClickEvent, _, cx| this.ask_question(cx)),
-        );
-        let mut history = div().flex().flex_col().gap_4().w_full().min_w(px(0.0));
-        if self.qa_history.is_empty() {
-            history = history.child(qa_hints());
-        }
-        for entry in &self.qa_history {
-            let mut card = div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_5()
-                .bg(rgb(theme::active().bg_layer_01))
-                .border_1()
-                .border_color(rgb(theme::active().border_base))
-                .rounded(px(RADIUS_PANEL))
-                .child(
+    fn render_chat(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let t = theme::active();
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width);
+        let viewport_height = f32::from(viewport.height);
+        let width = self.chat_width.min((viewport_width - 24.0).max(380.0));
+        let height = self.chat_height.min((viewport_height - 40.0).max(360.0));
+        let left = self
+            .chat_left
+            .min((viewport_width - width - 12.0).max(12.0));
+        let top = self
+            .chat_top
+            .min((viewport_height - height - 12.0).max(12.0));
+        let document_name = self
+            .active_document
+            .as_ref()
+            .map(|document| document.name.clone())
+            .unwrap_or_default();
+        let analysis_ready = self.analysis.as_ref().is_some_and(|report| {
+            self.active_document
+                .as_ref()
+                .is_some_and(|document| report.document_id == document.id)
+        });
+        let close_button = div()
+            .id("chat-close")
+            .flex_none()
+            .size(px(32.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(RADIUS_ROW))
+            .bg(rgb(t.bg_layer_02))
+            .border_1()
+            .border_color(rgb(t.border_base))
+            .cursor_pointer()
+            .hover(move |style| style.border_color(rgb(t.text_accent)))
+            .child(icon("icons/close.svg", 14.0, t.text_muted))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_chat(cx)));
+
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .p_4()
+            .border_b_1()
+            .border_color(rgb(t.border_base))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon("icons/qa.svg", 18.0, t.text_accent))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Чат по ТЗ"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .bg(rgb(if analysis_ready {
+                                        t.bg_layer_03
+                                    } else {
+                                        t.bg_layer_02
+                                    }))
+                                    .text_xs()
+                                    .text_color(rgb(if analysis_ready {
+                                        t.text_accent
+                                    } else {
+                                        t.text_muted
+                                    }))
+                                    .child(if analysis_ready {
+                                        "анализ учтён"
+                                    } else {
+                                        "без анализа"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(t.text_muted))
+                            .truncate()
+                            .child(document_name),
+                    ),
+            )
+            .child(close_button);
+
+        let hints = [
+            "Какие требования к безопасности?",
+            "Какой срок реализации первого этапа?",
+            "Что входит в новый объём модернизации?",
+            "Почему получилась такая оценка часов и рисков?",
+        ];
+        let mut message_list = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4();
+        if self.chat_messages.is_empty() && self.chat_streaming.is_none() {
+            let mut hint_list = div().w_full().flex().flex_col().gap_2();
+            for (index, hint) in hints.iter().enumerate() {
+                let hint = *hint;
+                let hover_bg = t.bg_layer_02;
+                hint_list = hint_list.child(
                     div()
+                        .id(format!("chat-hint-{index}"))
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
-                        .items_start()
-                        .justify_between()
-                        .gap_3()
+                        .items_center()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(RADIUS_ROW))
+                        .bg(rgb(t.bg_input))
+                        .border_1()
+                        .border_color(rgb(t.border_base))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgb(hover_bg)))
+                        .child(div().text_color(rgb(t.text_accent)).child("→"))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .whitespace_normal()
                                 .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::active().text_base))
-                                .child(format!("Вопрос: {}", entry.question)),
+                                .text_color(rgb(t.text_muted))
+                                .child(hint),
                         )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.question_input = hint.to_string();
+                            this.focus_field(FieldId::Question, window, cx);
+                        })),
+                );
+            }
+            message_list = message_list.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded(px(RADIUS_PANEL))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(t.border_strong))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Спросите по ТЗ или готовому анализу"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgb(t.text_muted))
+                            .child("Чат видит текст документа, выполненный анализ и историю этого диалога."),
+                    )
+                    .child(hint_list),
+            );
+        } else {
+            for message in &self.chat_messages {
+                match message.role {
+                    ChatRole::User => {
+                        message_list = message_list.child(
+                            div().w_full().flex().justify_end().child(
+                                div()
+                                    .max_w(px((width - 120.0).max(220.0)))
+                                    .whitespace_normal()
+                                    .text_sm()
+                                    .text_color(rgb(t.on_accent))
+                                    .bg(rgb(t.accent))
+                                    .rounded(px(RADIUS_PANEL))
+                                    .px_4()
+                                    .py_3()
+                                    .child(message.text.clone()),
+                            ),
+                        );
+                    }
+                    ChatRole::Assistant => {
+                        let mut block = div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .whitespace_normal()
+                                    .text_sm()
+                                    .text_color(rgb(t.text_base))
+                                    .bg(rgb(t.bg_layer_02))
+                                    .border_1()
+                                    .border_color(rgb(t.border_base))
+                                    .rounded(px(RADIUS_PANEL))
+                                    .px_4()
+                                    .py_3()
+                                    .child(message.text.clone()),
+                            );
+                        for citation in message.citations.iter().take(4) {
+                            block = block.child(citation_row(cx, citation));
+                        }
+                        message_list = message_list.child(block);
+                    }
+                }
+            }
+            if let Some(stream) = &self.chat_streaming {
+                let mut content = div().flex().flex_col().gap_2().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(spinner("chat-spinner".to_string(), 14.0, t.text_accent))
                         .child(
                             div()
-                                .flex_none()
-                                .font_family(theme::FONT_MONO)
                                 .text_xs()
-                                .text_color(rgb(theme::active().text_faint))
-                                .child(entry.document_name.clone()),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(t.text_accent))
+                                .child(stream.status.clone()),
                         ),
-                )
-                .child(
+                );
+                if !stream.answer.is_empty() {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_sm()
+                            .text_color(rgb(t.text_base))
+                            .child(format!("{}▌", stream.answer)),
+                    );
+                }
+                message_list = message_list.child(
                     div()
                         .w_full()
                         .min_w(px(0.0))
-                        .whitespace_normal()
-                        .text_sm()
-                        .text_color(rgb(theme::active().text_muted))
-                        .child(entry.answer.answer.clone()),
+                        .bg(rgb(t.bg_layer_02))
+                        .border_1()
+                        .border_color(rgb(t.border_base))
+                        .rounded(px(RADIUS_PANEL))
+                        .px_4()
+                        .py_3()
+                        .child(content),
                 );
-            for citation in entry.answer.citations.iter().take(4) {
-                card = card.child(citation_row(cx, citation));
             }
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .font_family(theme::FONT_MONO)
-                    .text_xs()
-                    .text_color(rgb(theme::active().text_faint))
-                    .child("Ответ по документу"),
-            );
-            history = history.child(card);
         }
-        page.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .p_5()
-                .bg(rgb(theme::active().bg_layer_01))
-                .border_1()
-                .border_color(rgb(theme::active().border_base))
-                .rounded(px(RADIUS_PANEL))
-                .child(
-                    div()
-                        .font_family(theme::FONT_MONO)
-                        .text_xs()
-                        .text_color(rgb(theme::active().text_faint))
-                        .child(format!("Документ: {}", document.name)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_end()
-                        .gap_4()
-                        .child(ui_field(
-                            cx,
-                            FieldId::Question,
-                            "Вопрос по документу",
-                            &self.question_input,
-                            "Например: какие требования к безопасности и срокам?",
-                            self.focused_field == Some(FieldId::Question),
-                            None,
-                        ))
-                        .child(div().flex_none().child(ask_button)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::active().text_faint))
-                        .child("Enter — задать вопрос."),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::active().text_faint))
-                        .child("История вопросов"),
-                )
-                .child(history),
-        )
+
+        let scroll_area = div()
+            .id("chat-messages")
+            .w_full()
+            .min_w(px(0.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .scrollbar_width(px(6.0))
+            .track_scroll(&self.chat_scroll)
+            .child(message_list);
+
+        let send_button = ui_button(
+            "chat-send",
+            "Отправить",
+            true,
+            self.chat_streaming.is_some(),
+            cx.listener(|this, _: &ClickEvent, _, cx| this.send_chat(cx)),
+        );
+        let composer = div()
+            .flex_none()
+            .w_full()
+            .min_w(px(0.0))
+            .p_4()
+            .border_t_1()
+            .border_color(rgb(t.border_base))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_2()
+                    .child(ui_field(
+                        cx,
+                        FieldId::Question,
+                        "Вопрос",
+                        &self.question_input,
+                        "Например: какие сроки и риски по модернизации?",
+                        self.focused_field == Some(FieldId::Question),
+                        None,
+                    ))
+                    .child(div().flex_none().child(send_button)),
+            );
+
+        let resizing = self.chat_resize_drag.is_some();
+        let resize_handle = div()
+            .id("chat-resize-handle")
+            .absolute()
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .size(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(icon(
+                "icons/resize.svg",
+                14.0,
+                if resizing {
+                    t.text_accent
+                } else {
+                    t.text_faint
+                },
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.chat_resize_drag = Some((
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        this.chat_width,
+                        this.chat_height,
+                    ));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if let Some((start_x, start_y, start_width, start_height)) = this.chat_resize_drag {
+                    let delta_x = f32::from(event.position.x) - start_x;
+                    let delta_y = f32::from(event.position.y) - start_y;
+                    let viewport = window.viewport_size();
+                    let max_width =
+                        (f32::from(viewport.width) - this.chat_left - 12.0).clamp(380.0, 1100.0);
+                    let max_height =
+                        (f32::from(viewport.height) - this.chat_top - 12.0).clamp(360.0, 820.0);
+                    this.chat_width = (start_width + delta_x).clamp(380.0, max_width);
+                    this.chat_height = (start_height + delta_y).clamp(360.0, max_height);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.chat_resize_drag = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.chat_resize_drag = None;
+                    cx.notify();
+                }),
+            );
+
+        let panel = div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .h(px(height))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(RADIUS_PANEL))
+            .bg(rgb(t.bg_layer_01))
+            .border_1()
+            .border_color(rgb(t.border_strong))
+            .shadow_lg()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(header)
+            .child(scroll_area)
+            .child(composer)
+            .child(resize_handle);
+
+        div()
+            .relative()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .bg(rgba(0x00000055))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_chat(cx)),
+            )
+            .child(panel)
     }
 
     fn render_team(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4163,7 +4589,7 @@ impl TseckApp {
 }
 
 impl Render for TseckApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::set_active(self.theme);
         if !self.llm_ready {
             return self.render_onboarding(cx).into_any_element();
@@ -4193,10 +4619,6 @@ impl Render for TseckApp {
             }))
             .on_action(cx.listener(|this, _: &ShowDocuments, _, cx| {
                 this.tab = Tab::Documents;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ShowQa, _, cx| {
-                this.tab = Tab::Qa;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ShowTeam, _, cx| {
@@ -4233,6 +4655,9 @@ impl Render for TseckApp {
             )
             .child(self.render_footer());
         let mut root = root;
+        if self.chat_open && self.tab == Tab::Dashboard {
+            root = root.child(self.render_chat(window, cx));
+        }
         if self.document_viewer.is_some() {
             root = root.child(self.render_document_viewer(cx));
         }
@@ -4281,7 +4706,8 @@ fn self_after_import(
         app.status = Some(format!("Документ «{}» загружен", document.name));
         app.active_document = Some(document.clone());
         app.reset_scope_selection();
-        app.qa_history.clear();
+        app.chat_messages.clear();
+        app.chat_streaming = None;
         app.question_input.clear();
         app.dashboard_picker_open = false;
         app.document_expanded = false;
@@ -4778,16 +5204,6 @@ fn format_count(value: u64) -> String {
     out
 }
 
-fn format_usd(value: f64) -> String {
-    if !value.is_finite() || value <= 0.0 {
-        "$0.00".to_string()
-    } else if value < 0.01 {
-        format!("${value:.4}")
-    } else {
-        format!("${value:.2}")
-    }
-}
-
 fn usage_stat_block(t: &theme::Theme, label: &str, value: String) -> gpui::Div {
     div()
         .flex_1()
@@ -4869,15 +5285,6 @@ fn usage_card(usage: &AnalysisUsage, t: &theme::Theme) -> gpui::Div {
                     } else {
                         "нет данных".to_string()
                     },
-                ))
-                .child(usage_stat_block(
-                    t,
-                    "Стоимость",
-                    if available {
-                        format_usd(total.cost_usd)
-                    } else {
-                        "нет данных".to_string()
-                    },
                 )),
         );
     if available {
@@ -4900,11 +5307,6 @@ fn usage_card(usage: &AnalysisUsage, t: &theme::Theme) -> gpui::Div {
                 let stats = &stage.stats;
                 let tokens = if stats.available {
                     format_count(stats.total_tokens())
-                } else {
-                    "—".to_string()
-                };
-                let cost = if stats.available {
-                    format_usd(stats.cost_usd)
                 } else {
                     "—".to_string()
                 };
@@ -4934,10 +5336,7 @@ fn usage_card(usage: &AnalysisUsage, t: &theme::Theme) -> gpui::Div {
                                 .font_family(theme::FONT_MONO)
                                 .text_xs()
                                 .text_color(rgb(t.text_faint))
-                                .child(format!(
-                                    "{} запр. · {} ток. · {}",
-                                    stats.requests, tokens, cost
-                                )),
+                                .child(format!("{} запр. · {} ток.", stats.requests, tokens)),
                         ),
                 );
             }
@@ -4951,7 +5350,7 @@ fn usage_card(usage: &AnalysisUsage, t: &theme::Theme) -> gpui::Div {
                 .whitespace_normal()
                 .text_xs()
                 .text_color(rgb(t.text_muted))
-                .child("Детальные токены и стоимость недоступны для этого способа подключения."),
+                .child("Детальные токены недоступны для этого способа подключения."),
         );
     }
     card
@@ -5587,63 +5986,6 @@ fn citation_button(cx: &mut Context<TseckApp>, citation: &Citation) -> impl Into
         }))
 }
 
-fn qa_hints() -> impl IntoElement {
-    let hints = [
-        "Какие требования к безопасности?",
-        "Какой срок реализации первого этапа?",
-        "Что сказано про авторизацию и роли доступа?",
-        "Какие требования к производительности и нагрузке?",
-    ];
-    let mut list = div().flex().flex_col().gap_3();
-    for hint in hints {
-        list = list.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_color(rgb(theme::active().text_accent))
-                        .child("→"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(theme::active().text_muted))
-                        .child(hint),
-                ),
-        );
-    }
-    div()
-        .w_full()
-        .min_w(px(0.0))
-        .flex()
-        .flex_col()
-        .gap_4()
-        .p_5()
-        .bg(rgb(theme::active().bg_layer_01))
-        .border_1()
-        .border_dashed()
-        .border_color(rgb(theme::active().border_strong))
-        .rounded(px(RADIUS_PANEL))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Спросите ТЗ на естественном языке"),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .whitespace_normal()
-                .text_xs()
-                .text_color(rgb(theme::active().text_faint))
-                .child("Задайте вопрос своими словами. Приложение найдёт подходящие пункты в ТЗ и покажет ответ с цитатами — или честно скажет, если в документе об этом ничего нет."),
-        )
-        .child(list)
-}
-
 fn document_date_label(iso: &str) -> String {
     let date = iso.get(..10).unwrap_or(iso);
     let mut parts = date.split('-');
@@ -5950,7 +6292,6 @@ fn app_menus() -> Vec<Menu> {
         Menu::new("Вид").items([
             MenuItem::action("Дашборд", ShowDashboard),
             MenuItem::action("Документы", ShowDocuments),
-            MenuItem::action("Вопросы по ТЗ", ShowQa),
             MenuItem::action("Команда", ShowTeam),
             MenuItem::action("Настройки", ShowSettings),
             MenuItem::separator(),
@@ -6004,9 +6345,8 @@ fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-1", ShowDashboard, None),
         KeyBinding::new("cmd-2", ShowDocuments, None),
-        KeyBinding::new("cmd-3", ShowQa, None),
-        KeyBinding::new("cmd-4", ShowTeam, None),
-        KeyBinding::new("cmd-5", ShowSettings, None),
+        KeyBinding::new("cmd-3", ShowTeam, None),
+        KeyBinding::new("cmd-4", ShowSettings, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("cmd-z", UndoField, None),
         KeyBinding::new("cmd-shift-z", RedoField, None),

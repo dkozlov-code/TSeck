@@ -58,6 +58,10 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/close.svg",
         include_bytes!("../assets/icons/close.svg"),
     ),
+    (
+        "icons/resize.svg",
+        include_bytes!("../assets/icons/resize.svg"),
+    ),
 ];
 
 /// Bundled assets; only the static SVG icon set is currently shipped.
